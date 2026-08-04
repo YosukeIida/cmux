@@ -6684,20 +6684,35 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             return abort("noSeed row=\(cell.row) column=\(cell.column) clickedRow='\(clickedRow)'")
         }
 
-        let adjacentIndex = seed.direction == .next ? cell.row + 1 : cell.row - 1
-        guard let adjacentRow = readSingleRow(adjacentIndex) else {
-            return abort("noAdjacentRow adjacentIndex=\(adjacentIndex)")
+        // At most one read per named direction: `previousRow` only when
+        // `.previous` is named, `nextRow` only when `.next` is named. A
+        // bare-relative token touching both boundaries names both, for a
+        // max-4-read total (clicked, previous, next, re-read); anything
+        // else names one, for a max-3-read total (clicked, adjacent,
+        // re-read).
+        var previousRow: String?
+        if seed.directions.contains(.previous) {
+            previousRow = readSingleRow(cell.row - 1)
+        }
+        var nextRow: String?
+        if seed.directions.contains(.next) {
+            nextRow = readSingleRow(cell.row + 1)
+        }
+        guard previousRow != nil || nextRow != nil else {
+            return abort("noAdjacentRow directions=\(seed.directions)")
         }
 
         guard readSingleRow(cell.row) == clickedRow else { return abort("clickedRowChanged (TOCTOU)") }
 
         guard let candidate = TerminalPathResolver().resolveWrappedCandidate(
             seed: seed,
-            adjacentRow: adjacentRow,
+            previousRow: previousRow,
+            nextRow: nextRow,
             cwd: cwd
         ) else {
             return abort(
-                "noCandidate direction=\(seed.direction) clickedRow='\(clickedRow)' adjacentRow='\(adjacentRow)'"
+                "noCandidate directions=\(seed.directions) clickedRow='\(clickedRow)' " +
+                "previousRow='\(previousRow ?? "nil")' nextRow='\(nextRow ?? "nil")'"
             )
         }
 

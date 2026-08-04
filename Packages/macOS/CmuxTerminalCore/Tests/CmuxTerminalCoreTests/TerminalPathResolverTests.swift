@@ -252,10 +252,10 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         let seed = try #require(
             resolver.wrappedPathSeed(in: clickedRow, column: clickedRow.count - 1, cwd: "/tmp")
         )
-        #expect(seed.direction == .next)
+        #expect(seed.directions == [.next])
 
         let candidate = try #require(
-            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: "y", cwd: "/tmp")
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: nil, nextRow: "y", cwd: "/tmp")
         )
         #expect(candidate.path == existingFile)
     }
@@ -264,17 +264,20 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         let existingFile = "/Users/dev/project/very-long-directory-name/file.txt"
         let resolver = TerminalPathResolver(fileExists: existsIn([existingFile]))
         // The previous row wrapped, leaving the tail of the path (no
-        // leading `/`) at the start of the clicked row.
+        // leading `/`) at the start of the clicked row. The clicked row is
+        // a single bare-relative token touching both boundaries (nothing
+        // before or after it), so the seed is ambiguous; only supplying
+        // `previousRow` exercises the `.previous` derivation alone.
         let clickedRow = "file.txt"
         let previousRow = "/Users/dev/project/very-long-directory-name/"
 
         let seed = try #require(
             resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: "/tmp")
         )
-        #expect(seed.direction == .previous)
+        #expect(seed.directions == [.previous, .next])
 
         let candidate = try #require(
-            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: previousRow, cwd: "/tmp")
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nil, cwd: "/tmp")
         )
         #expect(candidate.path == existingFile)
     }
@@ -291,11 +294,13 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
     }
 
-    @Test func nonSlashTokenWithoutLeadingBoundaryReturnsNil() {
+    @Test func bareRelativeTokenTouchingNeitherBoundaryReturnsNil() {
         let resolver = TerminalPathResolver(fileExists: existsIn([]))
-        // A tab hard-delimits "bar" from "foo", but "foo" isn't just
-        // spaces, so the leading boundary isn't touched.
-        let clickedRow = "foo\tbar"
+        // Tabs hard-delimit "bar" from both "foo" before it and "baz"
+        // after it, so neither the leading nor the trailing boundary is
+        // touched (a bare-relative token touching only one boundary now
+        // gets that single direction; touching neither still returns nil).
+        let clickedRow = "foo\tbar\tbaz"
         #expect(
             resolver.wrappedPathSeed(in: clickedRow, column: 4, cwd: "/tmp") == nil
         )
@@ -335,23 +340,25 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         }
 
         #expect(
-            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: "y", cwd: "/tmp") == nil
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: nil, nextRow: "y", cwd: "/tmp") == nil
         )
     }
 
     @Test func candidateNotStartingWithSlashIsRejected() {
         let resolver = TerminalPathResolver(fileExists: existsIn([]))
         let clickedRow = "notAbsolute"
-        // Not `/`-prefixed and touches the leading boundary, so direction
-        // is `.previous`, but the joined candidate still won't start with
-        // `/` since neither fragment does.
+        // Not `/`-prefixed and touches both boundaries (nothing before or
+        // after this single-token row), so the seed is ambiguous; supplying
+        // only `previousRow` exercises the `.previous` derivation, whose
+        // joined candidate still won't start with `/` since neither
+        // fragment does.
         let seed = resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: "/tmp")
         guard let seed else {
             Issue.record("Expected a seed for the non-slash token")
             return
         }
         #expect(
-            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: "prefix", cwd: "/tmp") == nil
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: "prefix", nextRow: nil, cwd: "/tmp") == nil
         )
     }
 
@@ -367,7 +374,9 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
 
         let deeplyIndentedAdjacentRow = String(repeating: " ", count: 17) + "y"
         #expect(
-            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: deeplyIndentedAdjacentRow, cwd: "/tmp") == nil
+            resolver.resolveWrappedCandidate(
+                seed: seed, previousRow: nil, nextRow: deeplyIndentedAdjacentRow, cwd: "/tmp"
+            ) == nil
         )
     }
 
@@ -387,7 +396,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
             resolver.wrappedPathSeed(in: clickedRow, column: clickedRow.count - 1, cwd: "/tmp")
         )
         let candidate = try #require(
-            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: "y", cwd: "/tmp")
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: nil, nextRow: "y", cwd: "/tmp")
         )
         #expect(candidate.nativeMatchKey == clickedRow)
     }
@@ -410,10 +419,13 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
                 resolver.wrappedPathSeed(in: row2, column: column, cwd: "/tmp"),
                 "Expected a seed at column \(column)"
             )
-            #expect(seed.direction == .previous)
+            // row2 is a single bare-relative token touching both
+            // boundaries, so the seed is ambiguous; supplying only
+            // `previousRow` exercises the `.previous` derivation.
+            #expect(seed.directions == [.previous, .next])
 
             let candidate = try #require(
-                resolver.resolveWrappedCandidate(seed: seed, adjacentRow: row1, cwd: "/tmp"),
+                resolver.resolveWrappedCandidate(seed: seed, previousRow: row1, nextRow: nil, cwd: "/tmp"),
                 "Expected a candidate at column \(column)"
             )
             #expect(candidate.path == joinedPath)
@@ -435,9 +447,9 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
             Issue.record("Expected a seed for the non-slash token")
             return
         }
-        #expect(seed.direction == .previous)
+        #expect(seed.directions == [.previous, .next])
         #expect(
-            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: "foo", cwd: "/tmp") == nil
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: "foo", nextRow: nil, cwd: "/tmp") == nil
         )
     }
 
@@ -453,7 +465,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
             return
         }
         #expect(
-            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: "foo", cwd: "/tmp") == nil
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: "foo", nextRow: nil, cwd: "/tmp") == nil
         )
     }
 
@@ -470,10 +482,10 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         let seed = try #require(
             resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd)
         )
-        #expect(seed.direction == .previous)
+        #expect(seed.directions == [.previous, .next])
 
         let candidate = try #require(
-            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: "./relproj/repor", cwd: cwd)
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: "./relproj/repor", nextRow: nil, cwd: cwd)
         )
         #expect(candidate.path == existingFile)
     }
@@ -490,27 +502,215 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         let seed = try #require(
             resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd)
         )
-        #expect(seed.direction == .previous)
+        #expect(seed.directions == [.previous, .next])
 
         let candidate = try #require(
-            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: "notes/repor", cwd: cwd)
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: "notes/repor", nextRow: nil, cwd: cwd)
         )
         #expect(candidate.path == existingFile)
         #expect(candidate.path != "notes/report.md")
     }
+}
 
-    // Leading-side click gap (issue #8810 follow-up): a bare-relative token
-    // that touches both the leading and trailing boundary of its row (a
-    // lone token filling the whole row, e.g. "research/docs/not" wrapping
-    // to "es/report.html") is the *start* of the wrapped path, so it should
-    // be resolvable via `.next`. Today's direction rule only ever reports
-    // `.previous` for a non-`/`-prefixed token, regardless of which
-    // boundary(ies) it touches, so a `.next` derivation is never even
-    // attempted for the leading row of a wrapped relative path.
-    @Test func bareRelativeTokenTouchingBothBoundariesCannotYetDeriveNextDirection() {
-        let resolver = TerminalPathResolver(fileExists: existsIn([]))
+@Suite struct TerminalWrappedBidirectionalResolutionTests {
+    /// Records every path probed via `fileExists`, so tests can assert the
+    /// documented per-direction I/O budget (at most one probe for the
+    /// adjacent fragment alone and one for the joined candidate, per
+    /// direction actually attempted) instead of only asserting the result.
+    /// Tests construct the seed through a separate, non-recording resolver
+    /// so the row-local check's own probe (a separate budget) never counts
+    /// against the wrapped-candidate-phase assertions here.
+    private final class ProbeRecorder: @unchecked Sendable {
+        private(set) var probedPaths: [String] = []
+        private let existingPaths: Set<String>
+
+        init(existingPaths: Set<String>) {
+            self.existingPaths = existingPaths
+        }
+
+        func fileExists(_ path: String) -> Bool {
+            probedPaths.append(path)
+            return existingPaths.contains((path as NSString).standardizingPath)
+        }
+    }
+
+    // Leading-side click: the clicked row is the *start* of a bare-relative
+    // path that hard-wrapped ("research/docs/not" / "es/report.html"). The
+    // seed is ambiguous (a lone token touches both boundaries), but only
+    // the `.next` derivation resolves to an existing file — the supplied
+    // `previousRow` doesn't form a dotted, path-shaped join — so exactly
+    // one candidate is produced and it's the full joined path.
+    @Test func leadingSideClickResolvesViaNextOnlyAndOpensOnce() throws {
+        let cwd = "/tmp"
+        let existingFile = "/tmp/research/docs/notes/report.html"
         let clickedRow = "research/docs/not"
-        let seed = resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: "/tmp")
-        #expect(seed?.direction == .next)
+
+        let seedResolver = TerminalPathResolver(fileExists: existsIn([]))
+        let seed = try #require(seedResolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+        #expect(seed.directions == [.previous, .next])
+
+        let resolver = TerminalPathResolver(fileExists: existsIn([existingFile]))
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(
+                seed: seed,
+                previousRow: "unrelated/xyz",
+                nextRow: "es/report.html",
+                cwd: cwd
+            )
+        )
+        #expect(candidate.path == existingFile)
+    }
+
+    // Continuation-side click: the clicked row is the *tail* of the same
+    // hard-wrapped path. Only `.previous` resolves — the supplied
+    // `nextRow` doesn't form a path-shaped join — so exactly one candidate
+    // is produced.
+    @Test func continuationSideClickResolvesViaPreviousOnlyAndOpensOnce() throws {
+        let cwd = "/tmp"
+        let existingFile = "/tmp/research/docs/notes/report.html"
+        let clickedRow = "es/report.html"
+
+        let seedResolver = TerminalPathResolver(fileExists: existsIn([]))
+        let seed = try #require(seedResolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+        #expect(seed.directions == [.previous, .next])
+
+        let resolver = TerminalPathResolver(fileExists: existsIn([existingFile]))
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(
+                seed: seed,
+                previousRow: "research/docs/not",
+                nextRow: "unrelated/xyz",
+                cwd: cwd
+            )
+        )
+        #expect(candidate.path == existingFile)
+    }
+
+    // Both directions resolving to existing files — even to two different
+    // paths — is ambiguous and must not open anything. The clicked token
+    // itself contains `/` (satisfying `.next`'s leading-piece prefix-shape
+    // guard) and the previous row's fragment also contains `/` (satisfying
+    // `.previous`'s), so both directions clear every guard independently.
+    @Test func bothDirectionsResolvingIsAmbiguousAndOpensNothing() throws {
+        let cwd = "/tmp"
+        let clickedRow = "mid/dle.txt"
+        let previousJoin = "/tmp/a/premid/dle.txt"
+        let nextJoin = "/tmp/mid/dle.txt2/b"
+
+        let seedResolver = TerminalPathResolver(fileExists: existsIn([]))
+        let seed = try #require(seedResolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+        #expect(seed.directions == [.previous, .next])
+
+        let resolver = TerminalPathResolver(fileExists: existsIn([previousJoin, nextJoin]))
+        #expect(
+            resolver.resolveWrappedCandidate(
+                seed: seed,
+                previousRow: "a/pre",
+                nextRow: "2/b",
+                cwd: cwd
+            ) == nil
+        )
+    }
+
+    // The review counter-example, with a probe-count assertion: the
+    // prefix-shape guard rejects the join before any filesystem probe, so
+    // the coincidentally-existing `foobar` is never probed.
+    @Test func coincidentalJoinIsNeverProbed() throws {
+        let cwd = "/tmp"
+        let coincidental = "/tmp/foobar"
+        let clickedRow = "bar"
+
+        let seedResolver = TerminalPathResolver(fileExists: existsIn([]))
+        let seed = try #require(seedResolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+        #expect(seed.directions == [.previous, .next])
+
+        let recorder = ProbeRecorder(existingPaths: [coincidental])
+        let resolver = TerminalPathResolver(fileExists: recorder.fileExists)
+        #expect(
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: "foo", nextRow: nil, cwd: cwd) == nil
+        )
+        #expect(recorder.probedPaths.isEmpty)
+    }
+
+    // An explicit root/relative prefix seed only ever names `.next`; even
+    // when the caller supplies a `previousRow`, the opposite direction is
+    // never attempted (no fragment extraction, no probes against it).
+    @Test func explicitPrefixSeedNeverProbesThePreviousDirection() throws {
+        let cwd = "/tmp"
+        let existingFile = "/tmp/relproj/report.md"
+        let clickedRow = "./relproj/repor"
+
+        let seedResolver = TerminalPathResolver(fileExists: existsIn([]))
+        let seed = try #require(seedResolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+        #expect(seed.directions == [.next])
+
+        let recorder = ProbeRecorder(existingPaths: [existingFile])
+        let resolver = TerminalPathResolver(fileExists: recorder.fileExists)
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(
+                seed: seed,
+                previousRow: "this row is ignored entirely",
+                nextRow: "t.md",
+                cwd: cwd
+            )
+        )
+        #expect(candidate.path == existingFile)
+        // At most 2 probes (fragment alone + joined candidate) — none of
+        // them derived from `previousRow`.
+        #expect(recorder.probedPaths.count <= 2)
+        #expect(!recorder.probedPaths.contains { $0.contains("ignored") })
+    }
+
+    // An absolute (`/`-prefixed) seed likewise only ever names `.next` and
+    // never probes a `previousRow` the caller might still pass.
+    @Test func absolutePrefixSeedNeverProbesThePreviousDirection() throws {
+        let existingFile = "/Users/dev/project/TMLlaboratory"
+        let clickedRow = "/Users/dev/project/TMLlaborator"
+
+        let seedResolver = TerminalPathResolver(fileExists: existsIn([]))
+        let seed = try #require(
+            seedResolver.wrappedPathSeed(in: clickedRow, column: clickedRow.count - 1, cwd: "/tmp")
+        )
+        #expect(seed.directions == [.next])
+
+        let recorder = ProbeRecorder(existingPaths: [existingFile])
+        let resolver = TerminalPathResolver(fileExists: recorder.fileExists)
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(
+                seed: seed,
+                previousRow: "this row is ignored entirely",
+                nextRow: "y",
+                cwd: "/tmp"
+            )
+        )
+        #expect(candidate.path == existingFile)
+        #expect(recorder.probedPaths.count <= 2)
+        #expect(!recorder.probedPaths.contains { $0.contains("ignored") })
+    }
+
+    // Ambiguous bare-relative resolution stays within the documented I/O
+    // budget: at most 4 probes (2 per direction) even when both directions
+    // fully resolve.
+    @Test func ambiguousBareRelativeStaysWithinFourProbes() throws {
+        let cwd = "/tmp"
+        let clickedRow = "mid/dle.txt"
+        let previousJoin = "/tmp/a/premid/dle.txt"
+        let nextJoin = "/tmp/mid/dle.txt2/b"
+
+        let seedResolver = TerminalPathResolver(fileExists: existsIn([]))
+        let seed = try #require(seedResolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+        #expect(seed.directions == [.previous, .next])
+
+        let recorder = ProbeRecorder(existingPaths: [previousJoin, nextJoin])
+        let resolver = TerminalPathResolver(fileExists: recorder.fileExists)
+        #expect(
+            resolver.resolveWrappedCandidate(
+                seed: seed,
+                previousRow: "a/pre",
+                nextRow: "2/b",
+                cwd: cwd
+            ) == nil
+        )
+        #expect(recorder.probedPaths.count <= 4)
     }
 }

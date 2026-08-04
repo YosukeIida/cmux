@@ -12,14 +12,20 @@ public enum TerminalWrapDirection: Sendable {
     case previous
 }
 
-/// A hard-wrapped path token detected on the clicked row, awaiting the
-/// adjacent row before it can resolve to an existing file.
+/// A hard-wrapped path token detected on the clicked row, awaiting one or
+/// both adjacent rows before it can resolve to an existing file.
 ///
 /// Returned by ``TerminalPathResolver/wrappedPathSeed(in:column:cwd:)``.
-/// Callers only branch on ``direction`` to pick which adjacent row to read;
-/// every other tokenization detail stays private to the package.
+/// Callers read whichever adjacent row(s) ``directions`` names — one row
+/// for a single direction, both rows when it names two (ambiguous
+/// bare-relative token) — and pass whatever they read to
+/// ``TerminalPathResolver/resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)``.
+/// Every other tokenization detail stays private to the package.
 public struct TerminalWrappedPathSeed: Sendable {
-    public let direction: TerminalWrapDirection
+    /// The adjacent row(s) that could complete this token: one entry for an
+    /// unambiguous token, two (`[.previous, .next]`) for a bare-relative
+    /// token touching both boundaries.
+    public let directions: [TerminalWrapDirection]
     let token: String
 }
 
@@ -27,7 +33,7 @@ public struct TerminalWrappedPathSeed: Sendable {
 /// be opened.
 ///
 /// Returned by
-/// ``TerminalPathResolver/resolveWrappedCandidate(seed:adjacentRow:cwd:)``.
+/// ``TerminalPathResolver/resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)``.
 public struct TerminalWrappedPathResolution: Sendable, Equatable {
     /// The existing standardized file-system path to open.
     public let path: String
@@ -187,28 +193,48 @@ public struct TerminalPathResolver: Sendable {
         ), match.token.count <= Self.maxWrappedFragmentLength else {
             return nil
         }
-        return TerminalWrappedPathSeed(direction: match.direction, token: match.token)
+        return TerminalWrappedPathSeed(directions: match.directions, token: match.token)
     }
 
-    /// Resolves a ``TerminalWrappedPathSeed`` against the adjacent row it
-    /// named, returning the single existing path candidate, if any.
+    /// Resolves a ``TerminalWrappedPathSeed`` against the adjacent row(s)
+    /// its `directions` named, returning the single existing path
+    /// candidate, if any.
     ///
-    /// Guards against coincidental adjacency: if the adjacent row's own
-    /// fragment already resolves to an existing path by itself, this
-    /// returns `nil` rather than joining it to the clicked token.
+    /// Pass whichever row(s) the caller read for `seed.directions`: only
+    /// `previousRow` for a `.previous`-only seed, only `nextRow` for a
+    /// `.next`-only seed, or both for an ambiguous bare-relative seed. Each
+    /// named direction is resolved fully independently (its own fragment
+    /// extraction, prefix-shape guard, existence probes); this returns the
+    /// result only when **exactly one** direction succeeds. Zero
+    /// successes means no candidate; two successes means the click is
+    /// ambiguous between two equally-valid joins (even if they'd standardize
+    /// to the same path) and this deliberately still returns `nil` rather
+    /// than guess.
+    ///
+    /// Guards against coincidental adjacency per direction: if that
+    /// direction's own adjacent fragment already resolves to an existing
+    /// path by itself, that direction doesn't count as a success.
     ///
     /// Absolute candidates (`/`-prefixed) are always considered. A relative
-    /// candidate is considered only when it is path-shaped: it starts with
-    /// an explicit relative marker (`./`, `../`, `~/`), or it both contains
-    /// `/` and has a dotted leaf — mirroring Ghostty's own
-    /// `bare_relative_path_branch` shape (`ghostty/src/config/url.zig`) so
-    /// this doesn't accept anything Ghostty's own matcher wouldn't. Without
-    /// this, two unrelated adjacent bare words that happen to concatenate
-    /// into an existing relative path (e.g. adjacent row `foo`, clicked
-    /// token `bar`, with `cwd/foobar` existing) would false-positive: the
-    /// per-fragment existence guard, ASCII, single-candidate, and A-B-A
-    /// checks don't rule this out, since none of them reason about whether
-    /// the join is a real path shape.
+    /// candidate is considered only when the whole joined candidate is
+    /// path-shaped (an explicit relative marker, or both containing `/`
+    /// and having a dotted leaf — mirroring Ghostty's own
+    /// `bare_relative_path_branch` shape, `ghostty/src/config/url.zig`)
+    /// *and* the fragment leading that direction's join (the clicked token
+    /// for `.next`, the adjacent row's fragment for `.previous`) is itself
+    /// shaped like a path prefix (an explicit marker, or contains `/`).
+    /// Without the second check, two unrelated bare words that happen to
+    /// concatenate into an existing relative path (e.g. adjacent row
+    /// `foo`, clicked token `bar`, with `cwd/foobar` existing) would
+    /// false-positive: none of the other guards (per-fragment existence,
+    /// ASCII, single-candidate, A-B-A) reason about whether the join is a
+    /// real path shape.
+    ///
+    /// This never over-probes the filesystem: at most one existence probe
+    /// for the adjacent fragment alone and one for the joined candidate,
+    /// per direction actually attempted (so at most 4 total when both
+    /// directions are ambiguous) — never `resolveQuicklookPath`'s
+    /// multi-variant probing.
     ///
     /// A relative candidate resolves against `cwd` (matching
     /// ``resolveQuicklookPath(_:cwd:)``'s own expansion) before the
@@ -219,54 +245,93 @@ public struct TerminalPathResolver: Sendable {
     ///
     /// - Parameters:
     ///   - seed: The seed returned by ``wrappedPathSeed(in:column:cwd:)``.
-    ///   - adjacentRow: The full text of the row named by `seed.direction`.
+    ///   - previousRow: The row above the clicked row, if `seed.directions`
+    ///     names `.previous`; otherwise ignored.
+    ///   - nextRow: The row below the clicked row, if `seed.directions`
+    ///     names `.next`; otherwise ignored.
     ///   - cwd: The surface's working directory.
-    /// - Returns: The resolved candidate, or `nil` when no existing,
-    ///   path-shaped candidate joins the seed token to the adjacent row.
+    /// - Returns: The resolved candidate when exactly one direction
+    ///   succeeds; `nil` when zero or both do.
     public func resolveWrappedCandidate(
         seed: TerminalWrappedPathSeed,
+        previousRow: String?,
+        nextRow: String?,
+        cwd: String
+    ) -> TerminalWrappedPathResolution? {
+        var results: [TerminalWrappedPathResolution] = []
+
+        if seed.directions.contains(.previous), let previousRow {
+            if let result = resolveSingleDirection(.previous, token: seed.token, adjacentRow: previousRow, cwd: cwd) {
+                results.append(result)
+            }
+        }
+        if seed.directions.contains(.next), let nextRow {
+            if let result = resolveSingleDirection(.next, token: seed.token, adjacentRow: nextRow, cwd: cwd) {
+                results.append(result)
+            }
+        }
+
+        guard results.count == 1 else { return nil }
+        return results[0]
+    }
+
+    private func resolveSingleDirection(
+        _ direction: TerminalWrapDirection,
+        token: String,
         adjacentRow: String,
         cwd: String
     ) -> TerminalWrappedPathResolution? {
         let fragment: String?
-        switch seed.direction {
+        switch direction {
         case .next:
             fragment = adjacentRow.leadingContinuationFragment(maxIndentation: Self.maxContinuationIndentation)
         case .previous:
             fragment = adjacentRow.trailingContinuationFragment()
         }
-
         guard let fragment, fragment.count <= Self.maxWrappedFragmentLength else { return nil }
-        guard resolveQuicklookPath(fragment, cwd: cwd) == nil else { return nil }
+
+        // The fragment sum is checked before building the joined string so
+        // the length guard can't be bypassed by a pathological concatenation.
+        guard token.count + fragment.count <= Self.maxWrappedFragmentLength * 2 else { return nil }
+
+        let leadingPiece = direction == .next ? token : fragment
+        guard leadingPiece.isWrappedPathPrefixShaped else { return nil }
+
+        guard probeExists(fragment, cwd: cwd) == nil else { return nil }
 
         let candidateRaw: String
-        switch seed.direction {
+        switch direction {
         case .next:
-            candidateRaw = seed.token + fragment
+            candidateRaw = token + fragment
         case .previous:
-            candidateRaw = fragment + seed.token
+            candidateRaw = fragment + token
         }
+        guard candidateRaw.isWrappedPathCandidateShaped else { return nil }
 
-        guard candidateRaw.count <= Self.maxWrappedFragmentLength * 2,
-              candidateRaw.isWrappedPathCandidateShaped else {
-            return nil
-        }
-
-        let expandedCandidate = (candidateRaw as NSString).expandingTildeInPath
-        let candidatePath: String
-        if expandedCandidate.hasPrefix("/") {
-            candidatePath = expandedCandidate
-        } else {
-            guard !cwd.isEmpty else { return nil }
-            candidatePath = (cwd as NSString).appendingPathComponent(expandedCandidate)
-        }
-
-        let standardizedPath = (candidatePath as NSString).standardizingPath
-        guard fileExists(standardizedPath) else { return nil }
+        guard let standardizedPath = probeExists(candidateRaw, cwd: cwd) else { return nil }
 
         return TerminalWrappedPathResolution(
             path: standardizedPath,
-            nativeMatchKey: seed.token.normalizedTerminalWrapMatchKey()
+            nativeMatchKey: token.normalizedTerminalWrapMatchKey()
         )
+    }
+
+    /// A single, exact-candidate existence probe: expands `~`, resolves
+    /// against `cwd` when relative, standardizes, and checks existence
+    /// once. Deliberately not ``resolveQuicklookPath(_:cwd:)``, which tries
+    /// multiple punctuation-trimmed variants — that would silently multiply
+    /// the wrapped-candidate I/O budget past its documented per-direction
+    /// probe count.
+    private func probeExists(_ raw: String, cwd: String) -> String? {
+        let expanded = (raw as NSString).expandingTildeInPath
+        let candidatePath: String
+        if expanded.hasPrefix("/") {
+            candidatePath = expanded
+        } else {
+            guard !cwd.isEmpty else { return nil }
+            candidatePath = (cwd as NSString).appendingPathComponent(expanded)
+        }
+        let standardized = (candidatePath as NSString).standardizingPath
+        return fileExists(standardized) ? standardized : nil
     }
 }
