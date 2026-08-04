@@ -713,4 +713,62 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
         #expect(recorder.probedPaths.count <= 4)
     }
+
+    // Dogfood regression (issue #8810): the previous row wasn't a bare
+    // path — it was a markdown-list-style line labeling several file
+    // references ("  - html: /Users/.../docs/not"). Because a single
+    // space was tolerated as part of a wrap-continuation fragment (to
+    // support multi-word filenames elsewhere), trailingContinuationFragment
+    // walked backward straight through "html: " and "- " into the label
+    // text, since none of those characters are tabs or doubled spaces.
+    // The resulting fragment carried that label prefix into the joined
+    // candidate, which then couldn't possibly exist on disk — even though
+    // clickedRow/previousRow were read correctly and the *real* joined
+    // path (ignoring the label) does exist. Confirmed live via dogfood
+    // debug logs: `noCandidate` fired for both directions despite this.
+    @Test func dogfoodEvidence1IgnoresLabelPrefixOnPreviousRow() throws {
+        let cwd = "/tmp"
+        let joinedPath = "/Users/yosuke/workspace/github.com/TMLlaboratory/s-code/research/docs/notes/2026-07-31_scaffold_kl_foundations_and_measurement_limits.html"
+        let clickedRow = "  es/2026-07-31_scaffold_kl_foundations_and_measurement_limits.html"
+        let previousRow = "  - html: /Users/yosuke/workspace/github.com/TMLlaboratory/s-code/research/docs/not"
+        // A real non-ASCII status line from the same dogfood session,
+        // included to confirm it doesn't participate (ASCII fail-closed)
+        // rather than accidentally supplying a `.next` derivation too.
+        let nextRow = "  \u{23FF}  Stop says: \u{26A0} dotfiles \u{306B}\u{672A}\u{30B3}\u{30DF}\u{30C3}\u{30C8}\u{5909}\u{66F4}\u{304C} "
+
+        let resolver = TerminalPathResolver(fileExists: existsIn([joinedPath]))
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 2, cwd: cwd))
+        #expect(seed.directions == [.previous, .next])
+
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd)
+        )
+        #expect(candidate.path == joinedPath)
+    }
+
+    // Dogfood regression, second live example (issue #8810): the *clicked*
+    // row itself carried a label prefix ("  - md: /Users/.../notes/202"),
+    // so the same single-space-tolerant scan swallowed "- md: " into the
+    // token used for the `.next` direction (and, before this fix, made the
+    // seed wrongly ambiguous — see below). The real absolute path (minus
+    // the label) joins with the next row's continuation and exists.
+    @Test func dogfoodEvidence2IgnoresLabelPrefixOnClickedRow() throws {
+        let cwd = "/tmp"
+        let joinedPath = "/Users/yosuke/workspace/github.com/TMLlaboratory/s-code/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
+        let clickedRow = "  - md: /Users/yosuke/workspace/github.com/TMLlaboratory/s-code/research/docs/notes/202"
+        let nextRow = "  6-07-31_key_cost_volume_price_and_probability_floor.md"
+
+        let resolver = TerminalPathResolver(fileExists: existsIn([joinedPath]))
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 12, cwd: cwd))
+        // The real path token starts with `/`, so with the label prefix
+        // correctly excluded, this must be unambiguously `.next` only —
+        // never bidirectional (an explicit root prefix never tries
+        // `.previous`, per resolveWrappedCandidate's doc comment).
+        #expect(seed.directions == [.next])
+
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: nil, nextRow: nextRow, cwd: cwd)
+        )
+        #expect(candidate.path == joinedPath)
+    }
 }
