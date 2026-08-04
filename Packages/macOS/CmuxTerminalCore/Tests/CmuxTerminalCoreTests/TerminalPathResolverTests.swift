@@ -420,3 +420,47 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         }
     }
 }
+
+@Suite struct TerminalWrappedRelativePathResolutionTests {
+    // An explicit relative marker (`./`) is allowed even without a dotted
+    // leaf requirement being separately satisfied by the marker itself, and
+    // the resolved path is the cwd-joined, standardized absolute path —
+    // never the raw "./..." string.
+    @Test func explicitRelativePrefixIsAllowedAndResolvesToAbsolutePath() throws {
+        let cwd = "/Users/dev/project"
+        let existingFile = "/Users/dev/project/relproj/report.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([existingFile]))
+        let clickedRow = "t.md"
+
+        let seed = try #require(
+            resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd)
+        )
+        #expect(seed.direction == .previous)
+
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: "./relproj/repor", cwd: cwd)
+        )
+        #expect(candidate.path == existingFile)
+    }
+
+    // Continuation-side click, bare relative candidate (no explicit marker):
+    // contains `/` and has a dotted leaf, so it's path-shaped, and it
+    // resolves against cwd to the standardized absolute path.
+    @Test func continuationSideRelativeWrapSucceedsWithDottedBareRelative() throws {
+        let cwd = "/Users/dev/project"
+        let existingFile = "/Users/dev/project/notes/report.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([existingFile]))
+        let clickedRow = "t.md"
+
+        let seed = try #require(
+            resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd)
+        )
+        #expect(seed.direction == .previous)
+
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: "notes/repor", cwd: cwd)
+        )
+        #expect(candidate.path == existingFile)
+        #expect(candidate.path != "notes/report.md")
+    }
+}
