@@ -388,7 +388,15 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
     }
 
-    @Test func nativeMatchKeyIsTheNormalizedClickedToken() throws {
+    // Dogfood regression (override skipped 5/8 times despite a correct
+    // resolver): Ghostty's own hard-wrap link continuation (`link_wrap.zig`)
+    // reports the *whole joined match text* to its `open_url` callback, not
+    // just the clicked row's local piece. A `nativeMatchKey` missing the
+    // adjacent fragment can never equal that callback's raw URL whenever a
+    // continuation actually joined two rows, so the exact-match arbitration
+    // in `handleCommandClickOpenURLCallback` silently falls through to
+    // Ghostty's own (possibly wrong) URL instead of claiming the override.
+    @Test func nativeMatchKeyIsTheFullJoinedCandidateForNextDirection() throws {
         let existingFile = "/Users/dev/project/TMLlaboratory"
         let resolver = TerminalPathResolver(fileExists: existsIn([existingFile]))
         let clickedRow = "/Users/dev/project/TMLlaborator"
@@ -398,7 +406,21 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         let candidate = try #require(
             resolver.resolveWrappedCandidate(seed: seed, previousRow: nil, nextRow: "y", cwd: "/tmp")
         )
-        #expect(candidate.nativeMatchKey == clickedRow)
+        #expect(candidate.nativeMatchKey == clickedRow + "y")
+    }
+
+    @Test func nativeMatchKeyJoinsFragmentBeforeTokenForPreviousDirection() throws {
+        let existingFile = "/Users/dev/project/notes/2026-report.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([existingFile]))
+        let previousRow = "/Users/dev/project/"
+        let clickedRow = "notes/2026-report.md"
+        let seed = try #require(
+            resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: "/tmp")
+        )
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nil, cwd: "/tmp")
+        )
+        #expect(candidate.nativeMatchKey == previousRow + clickedRow)
     }
 
     // Dogfood regression: a hard-wrapped previous row containing multiple
