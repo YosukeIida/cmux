@@ -195,15 +195,34 @@ public struct TerminalPathResolver: Sendable {
     ///
     /// Guards against coincidental adjacency: if the adjacent row's own
     /// fragment already resolves to an existing path by itself, this
-    /// returns `nil` rather than joining it to the clicked token. Only
-    /// absolute-path candidates (`/`-prefixed) are considered.
+    /// returns `nil` rather than joining it to the clicked token.
+    ///
+    /// Absolute candidates (`/`-prefixed) are always considered. A relative
+    /// candidate is considered only when it is path-shaped: it starts with
+    /// an explicit relative marker (`./`, `../`, `~/`), or it both contains
+    /// `/` and has a dotted leaf — mirroring Ghostty's own
+    /// `bare_relative_path_branch` shape (`ghostty/src/config/url.zig`) so
+    /// this doesn't accept anything Ghostty's own matcher wouldn't. Without
+    /// this, two unrelated adjacent bare words that happen to concatenate
+    /// into an existing relative path (e.g. adjacent row `foo`, clicked
+    /// token `bar`, with `cwd/foobar` existing) would false-positive: the
+    /// per-fragment existence guard, ASCII, single-candidate, and A-B-A
+    /// checks don't rule this out, since none of them reason about whether
+    /// the join is a real path shape.
+    ///
+    /// A relative candidate resolves against `cwd` (matching
+    /// ``resolveQuicklookPath(_:cwd:)``'s own expansion) before the
+    /// existence probe, and ``TerminalWrappedPathResolution/path`` is
+    /// always that resolved, standardized absolute path — never the raw
+    /// relative string — so a caller reopening it later can't have it
+    /// reinterpreted against a different working directory.
     ///
     /// - Parameters:
     ///   - seed: The seed returned by ``wrappedPathSeed(in:column:cwd:)``.
     ///   - adjacentRow: The full text of the row named by `seed.direction`.
     ///   - cwd: The surface's working directory.
-    /// - Returns: The resolved candidate, or `nil` when no existing
-    ///   absolute path joins the seed token to the adjacent row.
+    /// - Returns: The resolved candidate, or `nil` when no existing,
+    ///   path-shaped candidate joins the seed token to the adjacent row.
     public func resolveWrappedCandidate(
         seed: TerminalWrappedPathSeed,
         adjacentRow: String,
@@ -220,20 +239,29 @@ public struct TerminalPathResolver: Sendable {
         guard let fragment, fragment.count <= Self.maxWrappedFragmentLength else { return nil }
         guard resolveQuicklookPath(fragment, cwd: cwd) == nil else { return nil }
 
-        let candidate: String
+        let candidateRaw: String
         switch seed.direction {
         case .next:
-            candidate = seed.token + fragment
+            candidateRaw = seed.token + fragment
         case .previous:
-            candidate = fragment + seed.token
+            candidateRaw = fragment + seed.token
         }
 
-        guard candidate.hasPrefix("/"),
-              candidate.count <= Self.maxWrappedFragmentLength * 2 else {
+        guard candidateRaw.count <= Self.maxWrappedFragmentLength * 2,
+              candidateRaw.isWrappedPathCandidateShaped else {
             return nil
         }
 
-        let standardizedPath = (candidate as NSString).standardizingPath
+        let expandedCandidate = (candidateRaw as NSString).expandingTildeInPath
+        let candidatePath: String
+        if expandedCandidate.hasPrefix("/") {
+            candidatePath = expandedCandidate
+        } else {
+            guard !cwd.isEmpty else { return nil }
+            candidatePath = (cwd as NSString).appendingPathComponent(expandedCandidate)
+        }
+
+        let standardizedPath = (candidatePath as NSString).standardizingPath
         guard fileExists(standardizedPath) else { return nil }
 
         return TerminalWrappedPathResolution(

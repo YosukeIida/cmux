@@ -342,6 +342,23 @@ extension String {
     func normalizedTerminalWrapMatchKey() -> String {
         trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// Whether a joined wrapped-path candidate is shaped like a real path
+    /// rather than an incidental concatenation of two unrelated tokens.
+    ///
+    /// Absolute paths always qualify. A relative candidate qualifies only
+    /// with an explicit relative marker (`./`, `../`, `~/`), or by both
+    /// containing `/` and having a dotted leaf — mirroring the shape
+    /// Ghostty's own `bare_relative_path_branch` accepts
+    /// (`ghostty/src/config/url.zig`), so this never treats something
+    /// Ghostty's own matcher wouldn't as path-shaped.
+    var isWrappedPathCandidateShaped: Bool {
+        if hasPrefix("/") || hasPrefix("./") || hasPrefix("../") || hasPrefix("~/") {
+            return true
+        }
+        guard contains("/") else { return false }
+        return contains(".")
+    }
 }
 
 extension ArraySlice<Character> {

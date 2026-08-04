@@ -422,6 +422,41 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
 }
 
 @Suite struct TerminalWrappedRelativePathResolutionTests {
+    // Review counter-example: two unrelated bare words that happen to
+    // concatenate into an existing relative path must not false-positive.
+    // The per-fragment existence guard, ASCII, single-candidate, and A-B-A
+    // checks don't rule this out on their own since none of them reason
+    // about whether the join is a real path shape.
+    @Test func unrelatedAdjacentWordsDoNotFalsePositiveOnCoincidentalJoin() {
+        let coincidental = "/tmp/foobar"
+        let resolver = TerminalPathResolver(fileExists: existsIn([coincidental]))
+        let clickedRow = "bar"
+        guard let seed = resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: "/tmp") else {
+            Issue.record("Expected a seed for the non-slash token")
+            return
+        }
+        #expect(seed.direction == .previous)
+        #expect(
+            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: "foo", cwd: "/tmp") == nil
+        )
+    }
+
+    // Path-shape constraint: a relative candidate with a dotted leaf but no
+    // `/` at all is rejected, even though the joined path happens to exist
+    // (existence alone is not enough — a bare filename join isn't
+    // path-shaped the way Ghostty's own bare_relative_path_branch is).
+    @Test func relativeCandidateWithoutSlashIsRejectedByPathShape() {
+        let resolver = TerminalPathResolver(fileExists: existsIn(["/tmp/foo.txt"]))
+        let clickedRow = ".txt"
+        guard let seed = resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: "/tmp") else {
+            Issue.record("Expected a seed for the non-slash token")
+            return
+        }
+        #expect(
+            resolver.resolveWrappedCandidate(seed: seed, adjacentRow: "foo", cwd: "/tmp") == nil
+        )
+    }
+
     // An explicit relative marker (`./`) is allowed even without a dotted
     // leaf requirement being separately satisfied by the marker itself, and
     // the resolved path is the cwd-joined, standardized absolute path —
