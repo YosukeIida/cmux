@@ -498,4 +498,19 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         #expect(candidate.path == existingFile)
         #expect(candidate.path != "notes/report.md")
     }
+
+    // Leading-side click gap (issue #8810 follow-up): a bare-relative token
+    // that touches both the leading and trailing boundary of its row (a
+    // lone token filling the whole row, e.g. "research/docs/not" wrapping
+    // to "es/report.html") is the *start* of the wrapped path, so it should
+    // be resolvable via `.next`. Today's direction rule only ever reports
+    // `.previous` for a non-`/`-prefixed token, regardless of which
+    // boundary(ies) it touches, so a `.next` derivation is never even
+    // attempted for the leading row of a wrapped relative path.
+    @Test func bareRelativeTokenTouchingBothBoundariesCannotYetDeriveNextDirection() {
+        let resolver = TerminalPathResolver(fileExists: existsIn([]))
+        let clickedRow = "research/docs/not"
+        let seed = resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: "/tmp")
+        #expect(seed?.direction == .next)
+    }
 }
