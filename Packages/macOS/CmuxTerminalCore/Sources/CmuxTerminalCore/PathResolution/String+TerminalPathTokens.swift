@@ -273,14 +273,14 @@ extension String {
         guard unicodeScalars.allSatisfy(\.isASCII) else { return nil }
         let characters = Array(self)
         guard !characters.isEmpty, column >= 0, column < characters.count else { return nil }
-        guard !characters.isHardPathDelimiter(at: column) else { return nil }
+        guard !characters.isWrapTokenBoundary(at: column) else { return nil }
 
         var start = column
-        while start > 0, !characters.isHardPathDelimiter(at: start - 1) {
+        while start > 0, !characters.isWrapTokenBoundary(at: start - 1) {
             start -= 1
         }
         var end = column
-        while (end + 1) < characters.count, !characters.isHardPathDelimiter(at: end + 1) {
+        while (end + 1) < characters.count, !characters.isWrapTokenBoundary(at: end + 1) {
             end += 1
         }
 
@@ -324,12 +324,12 @@ extension String {
         }
         guard index <= maxIndentation,
               index < characters.count,
-              !characters.isHardPathDelimiter(at: index) else {
+              !characters.isWrapTokenBoundary(at: index) else {
             return nil
         }
 
         var end = index
-        while (end + 1) < characters.count, !characters.isHardPathDelimiter(at: end + 1) {
+        while (end + 1) < characters.count, !characters.isWrapTokenBoundary(at: end + 1) {
             end += 1
         }
         let fragment = String(characters[index...end])
@@ -351,10 +351,10 @@ extension String {
         while end >= 0, characters[end] == " " {
             end -= 1
         }
-        guard end >= 0, !characters.isHardPathDelimiter(at: end) else { return nil }
+        guard end >= 0, !characters.isWrapTokenBoundary(at: end) else { return nil }
 
         var start = end
-        while start > 0, !characters.isHardPathDelimiter(at: start - 1) {
+        while start > 0, !characters.isWrapTokenBoundary(at: start - 1) {
             start -= 1
         }
         let fragment = String(characters[start...end])
@@ -429,5 +429,25 @@ extension [Character] {
         let previousIsWhitespace = index > 0 && self[index - 1].isWhitespace
         let nextIsWhitespace = (index + 1) < count && self[index + 1].isWhitespace
         return previousIsWhitespace || nextIsWhitespace
+    }
+
+    /// Whether the character at `index` delimits a hard-wrap continuation
+    /// token or fragment: any whitespace at all, not just doubled runs.
+    ///
+    /// Unlike ``isHardPathDelimiter(at:)`` (used for row-local resolution,
+    /// where a single space must stay tolerable so multi-word filenames
+    /// like "My File.txt" can be clicked directly), the wrap-continuation
+    /// extractors (`wrapContinuationToken`, `leadingContinuationFragment`,
+    /// `trailingContinuationFragment`) mirror Ghostty's own
+    /// `bare_relative_path_branch`, whose `path_chars` class excludes space
+    /// entirely (`ghostty/src/config/url.zig`). Tolerating single spaces
+    /// here let arbitrary same-row prose ahead of a real path (list markers,
+    /// labels — e.g. `- html: /Users/.../file.html`) get swallowed into the
+    /// fragment, producing a garbage-prefixed candidate that can never
+    /// resolve even though the real path underneath exists (issue #8810,
+    /// dogfood repro where `noCandidate` fired for both directions despite
+    /// correct rows and an existing joined path).
+    fileprivate func isWrapTokenBoundary(at index: Int) -> Bool {
+        self[index].isWhitespace
     }
 }

@@ -1,7 +1,7 @@
 public import Foundation
 
 /// Which physical row completes a hard-wrapped path continuation.
-public enum TerminalWrapDirection: Sendable {
+public enum TerminalWrapDirection: Sendable, Hashable {
     /// The clicked token starts with `/`; its continuation, if any, is on
     /// the row below (the token is the start of an absolute path that ran
     /// out of columns).
@@ -10,6 +10,32 @@ public enum TerminalWrapDirection: Sendable {
     /// is on the row above (the token is the tail of a path that wrapped
     /// onto this row).
     case previous
+}
+
+/// Why one direction of a wrapped-path join succeeded or failed, for
+/// diagnostics. See
+/// ``TerminalPathResolver/diagnoseWrappedCandidate(seed:previousRow:nextRow:cwd:)``.
+public enum TerminalWrappedCandidateDirectionOutcome: Sendable, Equatable {
+    /// This direction produced the resolved candidate.
+    case succeeded(TerminalWrappedPathResolution)
+    /// The adjacent row had no token at its leading/trailing edge to extract.
+    case noFragment
+    /// The extracted fragment alone exceeds the per-fragment length cap.
+    case fragmentTooLong
+    /// The token and fragment lengths sum past the joined-candidate cap.
+    case candidateTooLong
+    /// The piece leading this direction's join (the clicked token for
+    /// `.next`, the adjacent fragment for `.previous`) isn't itself
+    /// shaped like a path prefix.
+    case leadingPieceNotPathPrefixShaped
+    /// The adjacent fragment already resolves to an existing path by
+    /// itself, so joining it would be coincidental, not a continuation.
+    case fragmentAloneExists
+    /// The joined candidate isn't shaped like a real path (mirroring
+    /// Ghostty's `bare_relative_path_branch`).
+    case candidateNotPathShaped
+    /// The joined, cwd-resolved candidate doesn't exist on disk.
+    case candidateDoesNotExist
 }
 
 /// A hard-wrapped path token detected on the clicked row, awaiting one or
@@ -258,21 +284,48 @@ public struct TerminalPathResolver: Sendable {
         nextRow: String?,
         cwd: String
     ) -> TerminalWrappedPathResolution? {
-        var results: [TerminalWrappedPathResolution] = []
+        let outcomes = diagnoseWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd)
+        let successes = outcomes.values.compactMap { outcome -> TerminalWrappedPathResolution? in
+            if case .succeeded(let resolution) = outcome { return resolution }
+            return nil
+        }
+        guard successes.count == 1 else { return nil }
+        return successes[0]
+    }
+
+    /// Runs the same independent-per-direction resolution as
+    /// ``resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)`` but
+    /// returns *why* each named direction succeeded or failed, instead of
+    /// collapsing straight to a single optional result.
+    ///
+    /// Exists for diagnostics: `noCandidate` alone doesn't say which of the
+    /// five independent guards (fragment extraction, length, leading-piece
+    /// prefix shape, fragment-alone existence, candidate shape, candidate
+    /// existence) rejected an otherwise-correct read. Callers doing the
+    /// real open should keep using
+    /// ``resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)`` — this
+    /// makes the same decision, just with its reasoning kept instead of
+    /// discarded, so it costs no extra filesystem probes.
+    ///
+    /// - Returns: An entry only for each direction `seed.directions` names
+    ///   *and* a corresponding row was supplied; a direction named by the
+    ///   seed with no row passed is simply absent (never attempted).
+    public func diagnoseWrappedCandidate(
+        seed: TerminalWrappedPathSeed,
+        previousRow: String?,
+        nextRow: String?,
+        cwd: String
+    ) -> [TerminalWrapDirection: TerminalWrappedCandidateDirectionOutcome] {
+        var outcomes: [TerminalWrapDirection: TerminalWrappedCandidateDirectionOutcome] = [:]
 
         if seed.directions.contains(.previous), let previousRow {
-            if let result = resolveSingleDirection(.previous, token: seed.token, adjacentRow: previousRow, cwd: cwd) {
-                results.append(result)
-            }
+            outcomes[.previous] = resolveSingleDirection(.previous, token: seed.token, adjacentRow: previousRow, cwd: cwd)
         }
         if seed.directions.contains(.next), let nextRow {
-            if let result = resolveSingleDirection(.next, token: seed.token, adjacentRow: nextRow, cwd: cwd) {
-                results.append(result)
-            }
+            outcomes[.next] = resolveSingleDirection(.next, token: seed.token, adjacentRow: nextRow, cwd: cwd)
         }
 
-        guard results.count == 1 else { return nil }
-        return results[0]
+        return outcomes
     }
 
     private func resolveSingleDirection(
@@ -280,7 +333,7 @@ public struct TerminalPathResolver: Sendable {
         token: String,
         adjacentRow: String,
         cwd: String
-    ) -> TerminalWrappedPathResolution? {
+    ) -> TerminalWrappedCandidateDirectionOutcome {
         let fragment: String?
         switch direction {
         case .next:
@@ -288,16 +341,17 @@ public struct TerminalPathResolver: Sendable {
         case .previous:
             fragment = adjacentRow.trailingContinuationFragment()
         }
-        guard let fragment, fragment.count <= Self.maxWrappedFragmentLength else { return nil }
+        guard let fragment else { return .noFragment }
+        guard fragment.count <= Self.maxWrappedFragmentLength else { return .fragmentTooLong }
 
         // The fragment sum is checked before building the joined string so
         // the length guard can't be bypassed by a pathological concatenation.
-        guard token.count + fragment.count <= Self.maxWrappedFragmentLength * 2 else { return nil }
+        guard token.count + fragment.count <= Self.maxWrappedFragmentLength * 2 else { return .candidateTooLong }
 
         let leadingPiece = direction == .next ? token : fragment
-        guard leadingPiece.isWrappedPathPrefixShaped else { return nil }
+        guard leadingPiece.isWrappedPathPrefixShaped else { return .leadingPieceNotPathPrefixShaped }
 
-        guard probeExists(fragment, cwd: cwd) == nil else { return nil }
+        guard probeExists(fragment, cwd: cwd) == nil else { return .fragmentAloneExists }
 
         let candidateRaw: String
         switch direction {
@@ -306,14 +360,14 @@ public struct TerminalPathResolver: Sendable {
         case .previous:
             candidateRaw = fragment + token
         }
-        guard candidateRaw.isWrappedPathCandidateShaped else { return nil }
+        guard candidateRaw.isWrappedPathCandidateShaped else { return .candidateNotPathShaped }
 
-        guard let standardizedPath = probeExists(candidateRaw, cwd: cwd) else { return nil }
+        guard let standardizedPath = probeExists(candidateRaw, cwd: cwd) else { return .candidateDoesNotExist }
 
-        return TerminalWrappedPathResolution(
+        return .succeeded(TerminalWrappedPathResolution(
             path: standardizedPath,
             nativeMatchKey: token.normalizedTerminalWrapMatchKey()
-        )
+        ))
     }
 
     /// A single, exact-candidate existence probe: expands `~`, resolves

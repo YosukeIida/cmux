@@ -6704,16 +6704,24 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
 
         guard readSingleRow(cell.row) == clickedRow else { return abort("clickedRowChanged (TOCTOU)") }
 
-        guard let candidate = TerminalPathResolver().resolveWrappedCandidate(
+        let resolver = TerminalPathResolver()
+        guard let candidate = resolver.resolveWrappedCandidate(
             seed: seed,
             previousRow: previousRow,
             nextRow: nextRow,
             cwd: cwd
         ) else {
+            #if DEBUG
+            let outcomes = resolver.diagnoseWrappedCandidate(
+                seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd
+            )
             return abort(
-                "noCandidate directions=\(seed.directions) clickedRow='\(clickedRow)' " +
+                "noCandidate directions=\(seed.directions) outcomes=\(outcomes) clickedRow='\(clickedRow)' " +
                 "previousRow='\(previousRow ?? "nil")' nextRow='\(nextRow ?? "nil")'"
             )
+            #else
+            return abort("noCandidate directions=\(seed.directions)")
+            #endif
         }
 
         #if DEBUG
