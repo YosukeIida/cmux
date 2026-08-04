@@ -6535,6 +6535,49 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         return true
     }
 
+    /// Reads exactly one physical row's text via a single-row selection.
+    ///
+    /// Ghostty's `selectionString` unwraps soft-wrapped lines by default,
+    /// so a selection spanning more than one row can silently join rows
+    /// together; bounding both pins to the same `y` keeps this to one
+    /// physical row regardless.
+    private func readSingleRow(_ row: Int) -> String? {
+        guard let surface, row >= 0 else { return nil }
+        let size = ghostty_surface_size(surface)
+        guard row < Int(size.rows) else { return nil }
+        let cols = max(Int(size.columns), 1)
+
+        let topLeft = ghostty_point_s(
+            tag: GHOSTTY_POINT_VIEWPORT,
+            coord: GHOSTTY_POINT_COORD_EXACT,
+            x: 0,
+            y: UInt32(row)
+        )
+        let bottomRight = ghostty_point_s(
+            tag: GHOSTTY_POINT_VIEWPORT,
+            coord: GHOSTTY_POINT_COORD_EXACT,
+            x: UInt32(cols - 1),
+            y: UInt32(row)
+        )
+        let selection = ghostty_selection_s(top_left: topLeft, bottom_right: bottomRight, rectangle: false)
+
+        var text = ghostty_text_s()
+        guard ghostty_surface_read_text(surface, selection, &text) else { return nil }
+        defer { ghostty_surface_free_text(surface, &text) }
+        guard let ptr = text.text, text.text_len > 0 else { return "" }
+        return String(decoding: Data(bytes: ptr, count: Int(text.text_len)), as: UTF8.self)
+    }
+
+#if DEBUG
+    /// Reads one physical grid row's raw text, for UI tests that need to
+    /// locate a hard-wrapped row without relying on the unwrapped-snapshot
+    /// text used elsewhere in this file (which joins soft-wrapped rows back
+    /// into one logical line).
+    func debugReadPhysicalRow(_ row: Int) -> String? {
+        readSingleRow(row)
+    }
+#endif
+
     /// Attempt to open the word under the mouse cursor as a file path, resolved
     /// against the terminal panel's current working directory.
     private func tryOpenWordAsPath(at point: NSPoint? = nil) {
@@ -8394,6 +8437,10 @@ final class GhosttySurfaceScrollView: NSView {
 
     func debugSimulateStationaryCommandClick(at point: NSPoint) -> [String: Any] {
         surfaceView.debugSimulateStationaryCommandClick(at: debugPointInSurface(point))
+    }
+
+    func debugReadPhysicalRow(_ row: Int) -> String? {
+        surfaceView.debugReadPhysicalRow(row)
     }
 #endif
 
