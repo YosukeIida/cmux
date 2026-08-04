@@ -64,8 +64,16 @@ public struct TerminalWrappedPathResolution: Sendable, Equatable {
     /// The existing standardized file-system path to open.
     public let path: String
     /// The exact-match key for correlating this candidate against a native
-    /// Ghostty `open_url` callback for the same click. Comparisons must be
-    /// exact; substring matching can misattribute an unrelated native link.
+    /// Ghostty `open_url` callback for the same click. This is the full
+    /// joined raw text (clicked token *and* adjacent fragment, in the same
+    /// order used to build ``path``), normalized the same way as the
+    /// callback's raw URL string — never just the clicked token alone.
+    /// Ghostty's own hard-wrap link continuation (`link_wrap.zig`) reports
+    /// the whole joined match text to `open_url`, so a key missing the
+    /// fragment half can never equal it whenever a continuation actually
+    /// joined two rows, silently falling through to Ghostty's own (still
+    /// possibly wrong) URL. Comparisons must be exact; substring matching
+    /// can misattribute an unrelated native link.
     public let nativeMatchKey: String
 
     public init(path: String, nativeMatchKey: String) {
@@ -366,7 +374,7 @@ public struct TerminalPathResolver: Sendable {
 
         return .succeeded(TerminalWrappedPathResolution(
             path: standardizedPath,
-            nativeMatchKey: token.normalizedTerminalWrapMatchKey()
+            nativeMatchKey: candidateRaw.normalizedTerminalWrapMatchKey()
         ))
     }
 

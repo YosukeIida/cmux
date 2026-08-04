@@ -6725,7 +6725,19 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         }
 
         #if DEBUG
-        cmuxDebugLog("link.wrappedPath.prepare succeeded path='\(candidate.path)' matchKey='\(candidate.nativeMatchKey)'")
+        // `seed.directions` names the direction(s) attempted, not which one
+        // succeeded; unambiguous when there's exactly one. A two-way
+        // (bare-relative) seed only reveals which one won at the
+        // `openURLCallback` comparison stage below, since re-deriving it
+        // here would re-run the same probes `resolveWrappedCandidate` just
+        // did, doubling this gesture's I/O budget for no diagnostic gain.
+        let directionNote = seed.directions.count == 1
+            ? "\(seed.directions[0])"
+            : "ambiguous(\(seed.directions))"
+        cmuxDebugLog(
+            "link.wrappedPath.prepare succeeded direction=\(directionNote) " +
+            "path='\(candidate.path)' matchKey='\(candidate.nativeMatchKey)'"
+        )
         #endif
         return .prepared(candidate)
     }
@@ -6779,10 +6791,15 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             matchKey: matchKey
         )
         #if DEBUG
+        let savedMatchKey: String? = {
+            if case .prepared(let candidate) = pendingCommandClickContext { return candidate.nativeMatchKey }
+            return nil
+        }()
+        let diagnosis = Self.matchKeyMismatchDiagnosis(saved: savedMatchKey, computed: matchKey, rawURL: urlString)
         cmuxDebugLog(
             "link.wrappedPath.openURLCallback rawURL='\(urlString)' matchKey='\(matchKey)' " +
             "hasExplicitScheme=\(hasScheme) priorState=\(String(describing: pendingCommandClickContext)) " +
-            "nextState=\(result.nextState) shouldClaim=\(result.shouldClaim)"
+            "nextState=\(result.nextState) shouldClaim=\(result.shouldClaim) \(diagnosis)"
         )
         #endif
         pendingCommandClickContext = result.nextState
@@ -6796,6 +6813,27 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         return URL(string: trimmed)?.scheme != nil
     }
+
+    #if DEBUG
+    /// A privacy-conscious summary of why a saved `nativeMatchKey` did or
+    /// didn't match a native callback's computed key: lengths and where the
+    /// two strings first/last agree, rather than the raw path content a
+    /// dogfood report would otherwise need to redact by hand to relay this.
+    /// `stage` distinguishes a mismatch that only the NUL-strip step would
+    /// resolve (native's `terminate_joined` sentinel wasn't the culprit)
+    /// from one that persists even after full normalization (the joined
+    /// text itself differs).
+    private static func matchKeyMismatchDiagnosis(saved: String?, computed: String, rawURL: String) -> String {
+        guard let saved else { return "matchDiagnosis=noPreparedCandidate" }
+        guard saved != computed else { return "matchDiagnosis=exactMatch" }
+        let whitespaceTrimmedOnly = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stage = whitespaceTrimmedOnly != computed ? "nulStrip" : "normalized"
+        let commonPrefixLength = zip(saved, computed).prefix { $0 == $1 }.count
+        let commonSuffixLength = zip(saved.reversed(), computed.reversed()).prefix { $0 == $1 }.count
+        return "matchDiagnosis=mismatch stage=\(stage) savedLength=\(saved.count) computedLength=\(computed.count) " +
+            "rawLength=\(rawURL.count) commonPrefixLength=\(commonPrefixLength) commonSuffixLength=\(commonSuffixLength)"
+    }
+    #endif
 
     /// Normalizes a native `open_url` callback's raw URL string the same
     /// way `TerminalWrappedPathResolution.nativeMatchKey` is derived, so
