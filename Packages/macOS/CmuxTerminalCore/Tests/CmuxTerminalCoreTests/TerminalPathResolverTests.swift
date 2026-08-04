@@ -391,4 +391,32 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
         #expect(candidate.nativeMatchKey == clickedRow)
     }
+
+    // Dogfood regression: a hard-wrapped previous row containing multiple
+    // `/` characters (not just the single `/` in the v4/v5 "TMLlaborator"
+    // fixture) must still join using the *whole* previous row as the
+    // fragment, not just the segment after the last `/`. A last-segment-only
+    // extraction would produce "notes/...html" (no leading `/`), which the
+    // absolute-only guard rejects, silently falling through to Ghostty's own
+    // (wrong) bare-relative-path match.
+    @Test func previousDirectionJoinsWholeRowWithMultipleSlashes() throws {
+        let row1 = "/Users/yosuke/workspace/github.com/TMLlaboratory/s-code/research/docs/not"
+        let row2 = "es/2026-07-31_scaffold_kl_foundations_and_measurement_limits.html"
+        let joinedPath = row1 + row2
+        let resolver = TerminalPathResolver(fileExists: existsIn([joinedPath]))
+
+        for column in [0, 5, 30, row2.count - 1] {
+            let seed = try #require(
+                resolver.wrappedPathSeed(in: row2, column: column, cwd: "/tmp"),
+                "Expected a seed at column \(column)"
+            )
+            #expect(seed.direction == .previous)
+
+            let candidate = try #require(
+                resolver.resolveWrappedCandidate(seed: seed, adjacentRow: row1, cwd: "/tmp"),
+                "Expected a candidate at column \(column)"
+            )
+            #expect(candidate.path == joinedPath)
+        }
+    }
 }

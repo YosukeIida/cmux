@@ -6654,42 +6654,56 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         at point: NSPoint,
         modifierFlags: NSEvent.ModifierFlags
     ) -> CommandClickContextState? {
-        guard !pendingLeftMouseDidDrag else { return nil }
-        guard modifierFlags.contains(.command) else { return nil }
-        guard !shouldSuppressCommandPathHover(for: modifierFlags) else { return nil }
+        func abort(_ reason: String) -> CommandClickContextState? {
+            #if DEBUG
+            cmuxDebugLog("link.wrappedPath.prepare abort reason=\(reason)")
+            #endif
+            return nil
+        }
+
+        guard !pendingLeftMouseDidDrag else { return abort("didDrag") }
+        guard modifierFlags.contains(.command) else { return abort("noCommand") }
+        guard !shouldSuppressCommandPathHover(for: modifierFlags) else { return abort("activeSelection") }
         guard let termSurface = terminalSurface,
               let workspace = termSurface.owningWorkspace(),
               workspace.canResolveTerminalPathsAgainstLocalFilesystem(
                   surfaceID: termSurface.id
-              ) else { return nil }
+              ) else { return abort("remoteOrMissingWorkspace") }
         guard let cwd = resolvedWordPathWorkingDirectory(workspace: workspace, terminalSurface: termSurface) else {
-            return nil
+            return abort("noCwd")
         }
-        guard let cell = gridCell(at: point) else { return nil }
+        guard let cell = gridCell(at: point) else { return abort("noGridCell") }
 
-        guard let clickedRow = readSingleRow(cell.row) else { return nil }
+        guard let clickedRow = readSingleRow(cell.row) else { return abort("noClickedRow row=\(cell.row)") }
 
         guard let seed = TerminalPathResolver().wrappedPathSeed(
             in: clickedRow,
             column: cell.column,
             cwd: cwd
         ) else {
-            return nil
+            return abort("noSeed row=\(cell.row) column=\(cell.column) clickedRow='\(clickedRow)'")
         }
 
         let adjacentIndex = seed.direction == .next ? cell.row + 1 : cell.row - 1
-        guard let adjacentRow = readSingleRow(adjacentIndex) else { return nil }
+        guard let adjacentRow = readSingleRow(adjacentIndex) else {
+            return abort("noAdjacentRow adjacentIndex=\(adjacentIndex)")
+        }
 
-        guard readSingleRow(cell.row) == clickedRow else { return nil }
+        guard readSingleRow(cell.row) == clickedRow else { return abort("clickedRowChanged (TOCTOU)") }
 
         guard let candidate = TerminalPathResolver().resolveWrappedCandidate(
             seed: seed,
             adjacentRow: adjacentRow,
             cwd: cwd
         ) else {
-            return nil
+            return abort(
+                "noCandidate direction=\(seed.direction) clickedRow='\(clickedRow)' adjacentRow='\(adjacentRow)'"
+            )
         }
 
+        #if DEBUG
+        cmuxDebugLog("link.wrappedPath.prepare succeeded path='\(candidate.path)' matchKey='\(candidate.nativeMatchKey)'")
+        #endif
         return .prepared(candidate)
     }
 
@@ -6734,11 +6748,20 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         urlString: String,
         request: TerminalLinkOpenRequest
     ) -> Bool {
+        let hasScheme = Self.hasExplicitScheme(urlString)
+        let matchKey = Self.normalizedCommandClickMatchKey(for: urlString)
         let result = TerminalCommandClickArbitrator.openURLCallbackResult(
             currentState: pendingCommandClickContext,
-            hasExplicitScheme: Self.hasExplicitScheme(urlString),
-            matchKey: Self.normalizedCommandClickMatchKey(for: urlString)
+            hasExplicitScheme: hasScheme,
+            matchKey: matchKey
         )
+        #if DEBUG
+        cmuxDebugLog(
+            "link.wrappedPath.openURLCallback rawURL='\(urlString)' matchKey='\(matchKey)' " +
+            "hasExplicitScheme=\(hasScheme) priorState=\(String(describing: pendingCommandClickContext)) " +
+            "nextState=\(result.nextState) shouldClaim=\(result.shouldClaim)"
+        )
+        #endif
         pendingCommandClickContext = result.nextState
         if result.shouldClaim {
             return true
@@ -6754,8 +6777,15 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     /// Normalizes a native `open_url` callback's raw URL string the same
     /// way `TerminalWrappedPathResolution.nativeMatchKey` is derived, so
     /// the two can be compared exactly.
+    ///
+    /// Also strips a trailing NUL: Ghostty's hard-wrap link-matching buffer
+    /// can carry a match-only NUL sentinel near a row boundary
+    /// (`link_wrap.zig`'s `terminate_joined` option), which
+    /// `.whitespacesAndNewlines` does not remove.
     private static func normalizedCommandClickMatchKey(for rawValue: String) -> String {
-        rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        rawValue
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
     }
 
     /// Attempt to open the word under the mouse cursor as a file path, resolved
