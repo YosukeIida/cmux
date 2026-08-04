@@ -6585,23 +6585,49 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
 
     /// Maps a view-local point to a (row, column) grid cell, or `nil` when
     /// the point falls outside the rendered grid.
+    ///
+    /// Uses `ghostty_surface_grid_metrics` for cell size and padding, in the
+    /// embedder's own logical (point) coordinate space — the same authority
+    /// `keyboardCopyModeGridMetrics` already uses for its cursor overlay. A
+    /// prior version hand-rolled this from `cellSize`/`ghostty_surface_size`
+    /// (`cell_width_px`/`cell_height_px`, *device* pixels — unrelated to
+    /// this view's *point*-space `bounds`/`point`) plus a hand-guessed
+    /// "leftover space is centered" padding, instead of Ghostty's actual
+    /// padding. On a Retina display that silently divided point-space
+    /// distances by a cell size roughly `backingScaleFactor` times too
+    /// large, so the computed row/column undershot the true click position
+    /// by roughly that same factor — growing with distance from the
+    /// origin, since it's a scale error, not a fixed offset. Ghostty's own
+    /// click handling doesn't have this bug: the embedder mouse-position
+    /// API documents its input as "screen coordinates" and internally
+    /// multiplies by content scale before touching pixel-space cell size
+    /// (`cursorPosToPixels` in `apprt/embedded.zig`); this view's own mouse
+    /// handling already relies on exactly that (`ghostty_surface_mouse_pos`
+    /// is called with raw, unscaled view points throughout this file), so
+    /// asking Ghostty for already-point-scaled geometry instead of
+    /// replicating its pixel-space internals is what keeps this cell lookup
+    /// consistent with it.
     private func gridCell(at point: NSPoint) -> TerminalGridCell? {
         guard let surface else { return nil }
-        let size = ghostty_surface_size(surface)
-        let rows = max(Int(size.rows), 1)
-        let cols = max(Int(size.columns), 1)
-        let resolvedCellWidth = cellSize.width > 0 ? cellSize.width : CGFloat(size.cell_width_px)
-        let resolvedCellHeight = cellSize.height > 0 ? cellSize.height : CGFloat(size.cell_height_px)
-        guard resolvedCellWidth > 0, resolvedCellHeight > 0 else { return nil }
+        var metrics = ghostty_surface_grid_metrics_s()
+        guard ghostty_surface_grid_metrics(surface, &metrics),
+              metrics.cell_width.isFinite, metrics.cell_width > 0,
+              metrics.cell_height.isFinite, metrics.cell_height > 0,
+              metrics.padding_left.isFinite, metrics.padding_left >= 0,
+              metrics.padding_top.isFinite, metrics.padding_top >= 0 else { return nil }
 
-        let xInset = max(0, (bounds.width - (CGFloat(cols) * resolvedCellWidth)) / 2)
-        let yInset = max(0, (bounds.height - (CGFloat(rows) * resolvedCellHeight)) / 2)
+        let rows = max(Int(metrics.rows), 1)
+        let cols = max(Int(metrics.columns), 1)
+        let cellWidth = CGFloat(metrics.cell_width)
+        let cellHeight = CGFloat(metrics.cell_height)
+        let xInset = CGFloat(metrics.padding_left)
+        let yInset = CGFloat(metrics.padding_top)
 
         let yFromTop = bounds.height - point.y
         guard yFromTop >= yInset, point.x >= xInset else { return nil }
 
-        let row = Int((yFromTop - yInset) / resolvedCellHeight)
-        let column = Int((point.x - xInset) / resolvedCellWidth)
+        let row = Int((yFromTop - yInset) / cellHeight)
+        let column = Int((point.x - xInset) / cellWidth)
         guard row >= 0, row < rows, column >= 0, column < cols else { return nil }
         return TerminalGridCell(row: row, column: column)
     }
@@ -6674,14 +6700,23 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         }
         guard let cell = gridCell(at: point) else { return abort("noGridCell") }
 
-        guard let clickedRow = readSingleRow(cell.row) else { return abort("noClickedRow row=\(cell.row)") }
+        // `row=N (viewport)`: `cell.row` and every `readSingleRow` argument
+        // below are all the same `GHOSTTY_POINT_VIEWPORT` coordinate that
+        // `gridCell(at:)` now reads via `ghostty_surface_grid_metrics` — the
+        // annotation exists so a dogfood report can see at a glance that
+        // there's no separate physical/logical row space in play here to
+        // suspect, unlike the unwrapped-snapshot text used elsewhere in
+        // this file.
+        guard let clickedRow = readSingleRow(cell.row) else {
+            return abort("noClickedRow row=\(cell.row) (viewport)")
+        }
 
         guard let seed = TerminalPathResolver().wrappedPathSeed(
             in: clickedRow,
             column: cell.column,
             cwd: cwd
         ) else {
-            return abort("noSeed row=\(cell.row) column=\(cell.column) clickedRow='\(clickedRow)'")
+            return abort("noSeed row=\(cell.row) (viewport) column=\(cell.column) clickedRow='\(clickedRow)'")
         }
 
         // At most one read per named direction: `previousRow` only when
