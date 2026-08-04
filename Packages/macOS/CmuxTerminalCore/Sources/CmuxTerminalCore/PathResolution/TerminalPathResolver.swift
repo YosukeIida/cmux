@@ -63,22 +63,36 @@ public struct TerminalWrappedPathSeed: Sendable {
 public struct TerminalWrappedPathResolution: Sendable, Equatable {
     /// The existing standardized file-system path to open.
     public let path: String
-    /// The exact-match key for correlating this candidate against a native
-    /// Ghostty `open_url` callback for the same click. This is the full
-    /// joined raw text (clicked token *and* adjacent fragment, in the same
-    /// order used to build ``path``), normalized the same way as the
-    /// callback's raw URL string — never just the clicked token alone.
-    /// Ghostty's own hard-wrap link continuation (`link_wrap.zig`) reports
-    /// the whole joined match text to `open_url`, so a key missing the
-    /// fragment half can never equal it whenever a continuation actually
-    /// joined two rows, silently falling through to Ghostty's own (still
-    /// possibly wrong) URL. Comparisons must be exact; substring matching
-    /// can misattribute an unrelated native link.
-    public let nativeMatchKey: String
+    /// Ordered, deduplicated, at most 3 exact-match keys for correlating
+    /// this candidate against a native Ghostty `open_url` callback for the
+    /// same click:
+    ///
+    /// 1. The raw, fully joined candidate text (clicked token and adjacent
+    ///    fragment concatenated in the order used to build ``path``).
+    /// 2. The clicked row's raw fragment (the token alone).
+    /// 3. The winning direction's adjacent row's raw fragment alone.
+    ///
+    /// Only the *winning* direction's constituents are ever included —
+    /// never a rejected direction's fragment, which would widen the set of
+    /// native text this candidate can claim beyond what this click actually
+    /// resolved. Empty entries are dropped and duplicates collapsed, so the
+    /// array can have fewer than 3 entries.
+    ///
+    /// "Raw" means the terminal-visible representation Ghostty's own
+    /// callback reports — not a filesystem-oriented path (no quote
+    /// removal, tilde expansion, or cwd resolution); only whitespace and a
+    /// trailing NUL are normalized, matching the callback side. Ghostty's
+    /// own hard-wrap link continuation (`link_wrap.zig`) can report either
+    /// the whole joined match text or just a same-row independent link
+    /// depending on how it parses the row, so a single fixed key can't
+    /// reliably equal every real callback shape for the same click.
+    /// Comparisons must be exact; substring matching can misattribute an
+    /// unrelated native link.
+    public let nativeMatchKeys: [String]
 
-    public init(path: String, nativeMatchKey: String) {
+    public init(path: String, nativeMatchKeys: [String]) {
         self.path = path
-        self.nativeMatchKey = nativeMatchKey
+        self.nativeMatchKeys = nativeMatchKeys
     }
 }
 
@@ -372,9 +386,15 @@ public struct TerminalPathResolver: Sendable {
 
         guard let standardizedPath = probeExists(candidateRaw, cwd: cwd) else { return .candidateDoesNotExist }
 
+        var matchKeys: [String] = []
+        for raw in [candidateRaw, token, fragment] {
+            let key = raw.normalizedTerminalWrapMatchKey()
+            guard !key.isEmpty, !matchKeys.contains(key) else { continue }
+            matchKeys.append(key)
+        }
         return .succeeded(TerminalWrappedPathResolution(
             path: standardizedPath,
-            nativeMatchKey: candidateRaw.normalizedTerminalWrapMatchKey()
+            nativeMatchKeys: matchKeys
         ))
     }
 

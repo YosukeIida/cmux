@@ -391,12 +391,14 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
     // Dogfood regression (override skipped 5/8 times despite a correct
     // resolver): Ghostty's own hard-wrap link continuation (`link_wrap.zig`)
     // reports the *whole joined match text* to its `open_url` callback, not
-    // just the clicked row's local piece. A `nativeMatchKey` missing the
+    // just the clicked row's local piece. A single match key missing the
     // adjacent fragment can never equal that callback's raw URL whenever a
     // continuation actually joined two rows, so the exact-match arbitration
     // in `handleCommandClickOpenURLCallback` silently falls through to
     // Ghostty's own (possibly wrong) URL instead of claiming the override.
-    @Test func nativeMatchKeyIsTheFullJoinedCandidateForNextDirection() throws {
+    // `nativeMatchKeys` covers both native shapes for the winning direction:
+    // the full joined candidate, and each of its two raw constituents.
+    @Test func nativeMatchKeysCoverTheFullJoinedCandidateAndBothConstituentsForNextDirection() throws {
         let existingFile = "/Users/dev/project/TMLlaboratory"
         let resolver = TerminalPathResolver(fileExists: existsIn([existingFile]))
         let clickedRow = "/Users/dev/project/TMLlaborator"
@@ -406,10 +408,10 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         let candidate = try #require(
             resolver.resolveWrappedCandidate(seed: seed, previousRow: nil, nextRow: "y", cwd: "/tmp")
         )
-        #expect(candidate.nativeMatchKey == clickedRow + "y")
+        #expect(candidate.nativeMatchKeys == [clickedRow + "y", clickedRow, "y"])
     }
 
-    @Test func nativeMatchKeyJoinsFragmentBeforeTokenForPreviousDirection() throws {
+    @Test func nativeMatchKeysJoinFragmentBeforeTokenForPreviousDirection() throws {
         let existingFile = "/Users/dev/project/notes/2026-report.md"
         let resolver = TerminalPathResolver(fileExists: existsIn([existingFile]))
         let previousRow = "/Users/dev/project/"
@@ -420,7 +422,46 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         let candidate = try #require(
             resolver.resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nil, cwd: "/tmp")
         )
-        #expect(candidate.nativeMatchKey == previousRow + clickedRow)
+        #expect(candidate.nativeMatchKeys == [previousRow + clickedRow, clickedRow, previousRow])
+    }
+
+    // Review requirement: only the *winning* direction's constituents are
+    // ever kept. An ambiguous bare-relative seed that only resolves via
+    // `.previous` must not leak the rejected `.next` direction's adjacent
+    // fragment into the key set — that would let this candidate claim
+    // native text belonging to a different, unresolved join.
+    @Test func nativeMatchKeysExcludeTheLosingDirectionsFragment() throws {
+        let existingFile = "/Users/dev/project/notes/2026-report.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([existingFile]))
+        let previousRow = "/Users/dev/project/"
+        let clickedRow = "notes/2026-report.md"
+        let rejectedNextRow = "unrelated-tail-that-does-not-exist"
+        let seed = try #require(
+            resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: "/tmp")
+        )
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(
+                seed: seed, previousRow: previousRow, nextRow: rejectedNextRow, cwd: "/tmp"
+            )
+        )
+        #expect(candidate.nativeMatchKeys == [previousRow + clickedRow, clickedRow, previousRow])
+        #expect(!candidate.nativeMatchKeys.contains(rejectedNextRow))
+    }
+
+    @Test func nativeMatchKeysDropDuplicateEntriesWhenTokenAndFragmentCoincide() throws {
+        // Token and fragment are, by coincidence, the exact same text — the
+        // 3-way key set (candidate, token, fragment) must collapse to the 2
+        // distinct entries rather than repeat the shared one.
+        let existingFile = "/ab/ab"
+        let resolver = TerminalPathResolver(fileExists: existsIn([existingFile]))
+        let clickedRow = "/ab"
+        let seed = try #require(
+            resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: "/tmp")
+        )
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: nil, nextRow: "/ab", cwd: "/tmp")
+        )
+        #expect(candidate.nativeMatchKeys == ["/ab/ab", "/ab"])
     }
 
     // Dogfood regression: a hard-wrapped previous row containing multiple
@@ -792,5 +833,54 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
             resolver.resolveWrappedCandidate(seed: seed, previousRow: nil, nextRow: nextRow, cwd: cwd)
         )
         #expect(candidate.path == joinedPath)
+    }
+}
+
+// Physical-row splitting for `ghostty_surface_read_text_physical_rows`
+// output (see `readPhysicalViewportSnapshot` in `GhosttyTerminalView.swift`).
+// The API's contract is only "doesn't unwrap soft-wrap boundaries," not a
+// guaranteed row count, so this is where the review's four splitting rules
+// live: split with empty subsequences kept, strip a trailing newline
+// sentinel, pad short results at the end only, and fail closed on anything
+// else rather than `prefix(rows)`-truncate and silently misattribute a
+// later row's text to an earlier index.
+@Suite struct TerminalPhysicalViewportRowSplitTests {
+    @Test func exactRowCountRoundTrips() {
+        #expect("a\nb\nc".splitPhysicalViewportRows(expectedRows: 3) == ["a", "b", "c"])
+    }
+
+    @Test func trailingNewlineSentinelIsStrippedNotCountedAsARow() {
+        #expect("a\nb\nc\n".splitPhysicalViewportRows(expectedRows: 3) == ["a", "b", "c"])
+    }
+
+    @Test func shortResultIsPaddedAtTheEndOnly() {
+        #expect("a\nb".splitPhysicalViewportRows(expectedRows: 4) == ["a", "b", "", ""])
+    }
+
+    @Test func leadingAndInnerEmptyRowsSurvive() {
+        #expect("\na\n\nb".splitPhysicalViewportRows(expectedRows: 4) == ["", "a", "", "b"])
+    }
+
+    @Test func tooManyRowsFailsClosedInsteadOfTruncating() {
+        // Two more entries than expected — well past the one-sentinel-entry
+        // case, so `prefix(rows)` would silently discard real content
+        // instead of surfacing the mismatch.
+        #expect("a\nb\nc\nd\ne".splitPhysicalViewportRows(expectedRows: 3) == nil)
+    }
+
+    @Test func expectedRowsPlusOneWithNonEmptyLastEntryFailsClosed() {
+        // Exactly one more entry than expected, but the last one isn't the
+        // empty-string sentinel a trailing newline would produce — some
+        // other inconsistency, not the known-safe case.
+        #expect("a\nb\nc\nd".splitPhysicalViewportRows(expectedRows: 3) == nil)
+    }
+
+    @Test func zeroOrNegativeExpectedRowsFailsClosed() {
+        #expect("a".splitPhysicalViewportRows(expectedRows: 0) == nil)
+        #expect("a".splitPhysicalViewportRows(expectedRows: -1) == nil)
+    }
+
+    @Test func emptyInputPadsAllRowsWhenExpectedRowsPositive() {
+        #expect("".splitPhysicalViewportRows(expectedRows: 3) == ["", "", ""])
     }
 }
