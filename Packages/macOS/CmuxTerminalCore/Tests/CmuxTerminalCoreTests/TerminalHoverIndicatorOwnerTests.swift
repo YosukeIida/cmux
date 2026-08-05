@@ -73,4 +73,33 @@ struct TerminalHoverIndicatorOwnerTests {
         let result = replaced.receivingExternalInactive(hoverEventID: 1, token: Self.token(1))
         #expect(result == replaced)
     }
+
+    // Pass 2 (impl-B-pass2-wiring): a stale native result never overwrites
+    // a newer external owner, even when the two main-thread projection
+    // tasks that carry them run in the OPPOSITE order from the events
+    // they answer — the event-1 native callback's task can legitimately
+    // execute on the main thread AFTER the event-2 external-active task
+    // already ran (e.g. the native callback itself was slow off the
+    // renderer thread), so this applies event 2's external-active first,
+    // then event 1's (older, out-of-order) native result second, and
+    // requires the mutable "current owner" var to still read external for
+    // event 2 afterward — the single-step tests above only ever apply one
+    // transition to a value built by-hand at the target event, never a
+    // sequence of transitions applied out of chronological order to a
+    // running value the way real dispatch does.
+    @Test("A late-arriving stale native task never overwrites a newer external owner already applied")
+    func lateStaleNativeTaskNeverOverwritesNewerExternalOwnerAppliedFirst() {
+        var currentOwner = TerminalHoverIndicatorOwner.none
+
+        // Main-thread task order: event 2's external-active task runs
+        // first (it happened to win the race to the main queue)...
+        currentOwner = currentOwner.receivingExternalActive(hoverEventID: 2, token: Self.token(2))
+        #expect(currentOwner == .external(hoverEventID: 2, token: Self.token(2)))
+
+        // ...then event 1's native-result task, dispatched EARLIER but
+        // delivered LATER, finally runs.
+        currentOwner = currentOwner.receivingNativeResult(hoverEventID: 1, url: "https://example.com")
+
+        #expect(currentOwner == .external(hoverEventID: 2, token: Self.token(2)))
+    }
 }
