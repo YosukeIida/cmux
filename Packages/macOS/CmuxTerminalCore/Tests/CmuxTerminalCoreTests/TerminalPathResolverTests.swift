@@ -3,7 +3,14 @@ import Testing
 import CmuxTerminalCore
 
 private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Bool {
-    { path in existingPaths.contains((path as NSString).standardizingPath) }
+    // Standardize the fixture set itself too, not just the incoming probe
+    // path — `NSString.standardizingPath` strips a trailing `/`
+    // (`"/a/b/".standardizingPath == "/a/b"`), so a directory fixture
+    // written with its natural trailing slash (as terminal-visible
+    // wrapped-path text always has one) would otherwise never match what
+    // `TerminalPathResolver.probeExists` actually looks up.
+    let standardized = Set(existingPaths.map { ($0 as NSString).standardizingPath })
+    return { path in standardized.contains((path as NSString).standardizingPath) }
 }
 
 @Suite struct TerminalPathTrailingPunctuationTests {
@@ -901,5 +908,33 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
 
     @Test func emptyInputPadsAllRowsWhenExpectedRowsPositive() {
         #expect("".splitPhysicalViewportRows(expectedRows: 3) == ["", "", ""])
+    }
+}
+
+// impl-slashseam-and-diagnostics — real-machine dogfood repro (issue
+// #8810 bug A, review-slash-boundary-and-codex-comparison.md §1-a).
+// Clicking the CONTINUATION row of a hard-wrapped path whose previous
+// row's trailing fragment is itself an existing directory
+// (".../research/docs/") fails to join, even though the full joined
+// file also exists — `fragmentAloneExists` in `resolveSingleDirection`
+// rejects the directory fragment unconditionally, with no exception for
+// an explicit `/` continuation seam. This is the row2/continuation-side
+// half of bug A (the row1/leading-side half is a separate, independent
+// rejection point — `wrappedPathSeed`'s row-local short-circuit — fixed
+// alongside this one).
+@Suite struct TerminalSlashSeamContinuationRegressionTests {
+    @Test func continuationSideClickJoinsThroughAnExistingDirectoryFragment() throws {
+        let cwd = "/tmp"
+        let previousRow = "/Users/dev/project/research/docs/"
+        let clickedRow = "notes/report.md"
+        let joinedFile = previousRow + clickedRow
+
+        let resolver = TerminalPathResolver(fileExists: existsIn([previousRow, joinedFile]))
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nil, cwd: cwd)
+        )
+        #expect(candidate.path == joinedFile)
     }
 }
