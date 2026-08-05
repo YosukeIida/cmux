@@ -102,4 +102,24 @@ struct TerminalHoverIndicatorOwnerTests {
 
         #expect(currentOwner == .external(hoverEventID: 2, token: Self.token(2)))
     }
+
+    // impl-B-serial-fix — real-machine dogfood repro. Ghostty's own
+    // `hover_input_epoch` only bumps on a cell/eligibility change, but the
+    // host's `hoverEventID` bumps on EVERY event unconditionally. A single
+    // sub-pixel mouse move within the SAME cell bumps `hoverEventID`
+    // without Ghostty ever re-validating the token, so Ghostty's resent
+    // native result for that unchanged cell arrives tagged with a
+    // "newer" host event id even though nothing Ghostty-side actually
+    // invalidated the still-current external token. The existing
+    // `ownedEvent < hoverEventID` branch above treats that as "native
+    // wins", which is the bug: the external owner (and its full 2-line
+    // underlined path) gets replaced by the native regex's 1-line
+    // fragment, even though Ghostty's own state for this cell hasn't
+    // changed at all.
+    @Test("A same-cell resent native result must not displace an active external owner")
+    func sameCellResentNativeMustNotDisplaceActiveExternal() {
+        let owner = TerminalHoverIndicatorOwner.external(hoverEventID: 1, token: Self.token(1))
+            .receivingNativeResult(hoverEventID: 2, url: "https://example.com/one-line-fragment")
+        #expect(owner == .external(hoverEventID: 1, token: Self.token(1)))
+    }
 }
