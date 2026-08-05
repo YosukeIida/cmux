@@ -126,7 +126,7 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     private func acceptPendingIfTokenMatches(_ token: HoverActivationTokenValue) {
         var revision: UInt64?
         lock.lock()
-        if let pendingEntry = mailbox.pending {
+        if let pendingEntry = mailbox.pending, pendingEntry.token == token {
             mailbox.acceptActive(pendingEntry)
             revision = mailbox.ownerRevision
         }
