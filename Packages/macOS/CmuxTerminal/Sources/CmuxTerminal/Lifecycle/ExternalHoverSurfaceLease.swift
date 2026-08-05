@@ -18,9 +18,16 @@ public import GhosttyKit
 /// pointer whose validity is the coordinator's responsibility to enforce,
 /// not the type system's.
 public struct ExternalHoverSurfaceLease: @unchecked Sendable {
-    let id: UUID
-    let lifetimeID: RuntimeSurfaceLifetimeID
-    let surface: ghostty_surface_t
+    // `public` (not just `internal`, despite the struct itself already being
+    // `public`): Pass 2's AppKit wiring (a different module, the app
+    // target) constructs the real `readPhysicalRows`/`callSetter`/
+    // `callClear` closures passed into `ExternalHoverWorkService.init` and
+    // must read `surface` (and, for symmetry/diagnostics, `id`/`lifetimeID`)
+    // off the lease those closures receive — a struct being `public` does
+    // NOT make its stored properties public by default.
+    public let id: UUID
+    public let lifetimeID: RuntimeSurfaceLifetimeID
+    public let surface: ghostty_surface_t
 }
 
 /// (B) ExternalHover — a teardown request deferred because a hover lease

@@ -260,9 +260,13 @@ public actor ExternalHoverWorkService {
     ///
     /// NEVER calls `receiveTransition` — that is Ghostty's real
     /// `external_link_hover` action-callback entry point exclusively
-    /// (wired in a later pass); synthesizing an `inactive` call here would
-    /// misrepresent to the ack reducer that Ghostty itself sent one.
-    func withdrawCurrentCandidate(request: ExternalHoverWorkRequest, reason: String) async {
+    /// (Pass 2's `GHOSTTY_ACTION_EXTERNAL_LINK_HOVER` handler); synthesizing
+    /// an `inactive` call here would misrepresent to the ack reducer that
+    /// Ghostty itself sent one. `public` because Pass 2's AppKit wiring
+    /// (a different module) calls this directly for every non-resolver
+    /// invalidation trigger (Cmd release, selection, remote, cwd/scroll/
+    /// resize, visibility loss, teardown) — `reason` is diagnostic only.
+    public func withdrawCurrentCandidate(request: ExternalHoverWorkRequest, reason: String) async {
         // A stale request must not clear a newer owner.
         guard isCurrent(request) else { return }
 
