@@ -148,8 +148,12 @@ struct ExternalHoverOwnerCoordinatorTests {
         // An ack for a DIFFERENT token arrives (e.g. a stale ack for a
         // candidate that has since been superseded, or answering some
         // other surface's setter call entirely).
-        coordinator.receiveTransition(token: Self.token(99), active: true)
+        let committed = coordinator.receiveTransition(token: Self.token(99), active: true)
 
+        // (B) wiring review Blocking 5: an active-mismatch ack returns
+        // false — the caller (the action handler) must relay this to
+        // Ghostty's ack reducer so the core never treats it as published.
+        #expect(committed == false)
         #expect(coordinator.currentMailbox.acceptedOwner == nil)
         #expect(coordinator.currentMailbox.pending == Self.entry(1))
         #expect(queue.count == 0)
@@ -168,6 +172,36 @@ struct ExternalHoverOwnerCoordinatorTests {
         #expect(coordinator.currentMailbox.pending == nil)
         queue.drainOneRound()
         #expect(recorder.applied == [.init(event: 5, token: Self.token(1), path: "/tmp/real-path")])
+    }
+
+    // (B) wiring review Blocking 5: receiveTransition's return value IS
+    // the acceptance the action handler must relay verbatim to Ghostty's
+    // ack reducer — this is the value that keeps host/core logical
+    // ownership in sync.
+    @Test("receiveTransition returns true only when the active ack's token matched pending")
+    func receiveTransitionReturnValueMatchesActiveOutcome() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let coordinator = makeCoordinator(queue: queue, recorder: recorder)
+
+        _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") { Self.token(1) }
+
+        let matched = coordinator.receiveTransition(token: Self.token(1), active: true)
+        #expect(matched == true)
+    }
+
+    @Test("receiveTransition always returns true for inactive, whether or not the token was owner")
+    func receiveTransitionInactiveAlwaysReturnsTrue() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let coordinator = makeCoordinator(queue: queue, recorder: recorder)
+
+        acceptViaRealFlow(coordinator, seed: 1)
+
+        // Matching current owner.
+        #expect(coordinator.receiveTransition(token: Self.token(1), active: false) == true)
+        // A token that was never owner at all — idempotent success either way.
+        #expect(coordinator.receiveTransition(token: Self.token(99), active: false) == true)
     }
 
     @Test("A false/error ack for a token that matches pending (but never activated) clears pending without becoming owner")

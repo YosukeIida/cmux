@@ -114,26 +114,41 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     /// below), and additionally clears `pending` if `pending.token ==
     /// token` — a setter call whose activation was rejected before ever
     /// becoming owner must not be resurrectable later.
-    public func receiveTransition(token: HoverActivationTokenValue, active: Bool) {
+    ///
+    /// (B) wiring review Blocking 5: returns whether this call committed
+    /// the host into logical acceptance, matching final-spec's
+    /// `performAction == true` contract exactly — the caller (the
+    /// `GHOSTTY_ACTION_EXTERNAL_LINK_HOVER` action handler) must return
+    /// this value verbatim to Ghostty's ack reducer.
+    /// - `active == true` and `token` matches `pending`: commits, `true`.
+    /// - `active == true` and `token` does NOT match `pending`: rejected,
+    ///   `false` — the core must not treat this as published.
+    /// - `active == false`: always `true` (idempotent per final-spec —
+    ///   the postcondition "`token` is not owner" holds either way).
+    @discardableResult
+    public func receiveTransition(token: HoverActivationTokenValue, active: Bool) -> Bool {
         if active {
-            acceptPendingIfTokenMatches(token)
-        } else {
-            clearPendingIfTokenMatches(token)
-            _ = inactive(token: token)
+            return acceptPendingIfTokenMatches(token)
         }
+        clearPendingIfTokenMatches(token)
+        return inactive(token: token)
     }
 
-    private func acceptPendingIfTokenMatches(_ token: HoverActivationTokenValue) {
+    @discardableResult
+    private func acceptPendingIfTokenMatches(_ token: HoverActivationTokenValue) -> Bool {
         var revision: UInt64?
+        var matched = false
         lock.lock()
         if let pendingEntry = mailbox.pending, pendingEntry.token == token {
             mailbox.acceptActive(pendingEntry)
             revision = mailbox.ownerRevision
+            matched = true
         }
         lock.unlock()
         if let revision {
             enqueueProjection(atRevision: revision)
         }
+        return matched
     }
 
     private func clearPendingIfTokenMatches(_ token: HoverActivationTokenValue) {
