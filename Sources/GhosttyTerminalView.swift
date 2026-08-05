@@ -6831,7 +6831,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     #if DEBUG
     private static let externalHoverSignposter = OSSignposter(
         subsystem: "com.cmux.terminal.external-hover",
-        category: .dynamicTracing
+        category: .pointsOfInterest
     )
     #endif
 
