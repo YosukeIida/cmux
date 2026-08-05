@@ -53,11 +53,22 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
         return mailbox
     }
 
-    /// Records `entry` as pending, then calls `setterCall` (the Ghostty
-    /// setter) while STILL holding the mailbox lock — see the type doc.
-    /// Never mutates `acceptedOwner`/`ownerRevision` itself; a pending-only
-    /// write never schedules a projection (there is nothing new to project
-    /// until an ack arrives via `acceptActive`/`inactive`).
+    /// Calls `setterCall` — the actual Ghostty setter — while holding the
+    /// mailbox lock, and only on success records the resulting pending
+    /// candidate in that SAME critical section. This is the fix for the
+    /// (B) wiring review's blocking finding: the real
+    /// `ghostty_surface_set_external_link_hover` mints its activation token
+    /// as an OUT PARAMETER — the caller never knows the token before the
+    /// call returns, so `setterCall` must itself perform the C call and
+    /// hand back whatever token it minted (or `nil`/`.zero` on failure).
+    /// Closing the setter call and the pending-write inside one lock
+    /// section is what prevents the race where Ghostty's callback for this
+    /// exact token could otherwise arrive before `pending` is published.
+    ///
+    /// On failure (`setterCall` returns `nil` or `.zero`), this does
+    /// nothing: no pending write happens, and any existing pending entry is
+    /// left untouched — a failed setter call must never clobber a still-
+    /// live earlier candidate.
     ///
     /// `setterCall` must never call back into any other method on this
     /// coordinator (or otherwise try to take this same lock) — `NSLock` is
@@ -65,14 +76,16 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     /// without synchronously calling back into cmux, so a real caller never
     /// needs to.
     @discardableResult
-    public func setPendingThenCallSetter<T>(
-        _ entry: ExternalHoverMailbox.Entry,
-        setterCall: () -> T
-    ) -> T {
+    public func callSetterAndRecordPending(
+        event: UInt64,
+        path: String,
+        setterCall: () -> HoverActivationTokenValue?
+    ) -> HoverActivationTokenValue? {
         lock.lock()
         defer { lock.unlock() }
-        mailbox.setPending(entry)
-        return setterCall()
+        guard let token = setterCall(), token != .zero else { return nil }
+        mailbox.setPending(.init(event: event, token: token, path: path))
+        return token
     }
 
     /// Clears the pending candidate without touching the accepted owner or
@@ -83,20 +96,52 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
         mailbox.clearPending()
     }
 
-    /// Ghostty's activation ack arrived with `active == true`: this is
-    /// synchronous acceptance into host logical ownership, not merely
-    /// "enqueued". Always an owner mutation (advances `ownerRevision`),
-    /// even if `entry` is identical to the current owner — the ack
-    /// semantics table's `T1->T2` row treats every acceptance as
-    /// unconditional. Schedules one projection of the new owner.
-    public func acceptActive(_ entry: ExternalHoverMailbox.Entry) {
-        let revision: UInt64 = {
-            lock.lock()
-            defer { lock.unlock() }
-            mailbox.acceptActive(entry)
-            return mailbox.ownerRevision
-        }()
-        enqueueProjection(atRevision: revision)
+    /// The ONLY entry point Ghostty's `external_link_hover` action callback
+    /// should call — it carries just `{token, active}`, never a path or
+    /// event id, so this is the sole place that ever turns a bare token
+    /// into an owner mutation.
+    ///
+    /// `active == true`: promotes `pending` to accepted owner ONLY if
+    /// `pending.token == token` — the callback has no other way to prove
+    /// which candidate this ack answers, so a mismatched token (a stale ack
+    /// for a candidate `pending` has already moved past, or a foreign
+    /// token) is silently rejected: no mutation, no projection. This is
+    /// what the (B) wiring review's blocking finding required — the old
+    /// `acceptActive(_ entry:)` accepted an arbitrary caller-supplied
+    /// `Entry` with no such check.
+    ///
+    /// `active == false`: idempotent per final-spec (see `inactive`
+    /// below), and additionally clears `pending` if `pending.token ==
+    /// token` — a setter call whose activation was rejected before ever
+    /// becoming owner must not be resurrectable later.
+    public func receiveTransition(token: HoverActivationTokenValue, active: Bool) {
+        if active {
+            acceptPendingIfTokenMatches(token)
+        } else {
+            clearPendingIfTokenMatches(token)
+            _ = inactive(token: token)
+        }
+    }
+
+    private func acceptPendingIfTokenMatches(_ token: HoverActivationTokenValue) {
+        var revision: UInt64?
+        lock.lock()
+        if let pendingEntry = mailbox.pending {
+            mailbox.acceptActive(pendingEntry)
+            revision = mailbox.ownerRevision
+        }
+        lock.unlock()
+        if let revision {
+            enqueueProjection(atRevision: revision)
+        }
+    }
+
+    private func clearPendingIfTokenMatches(_ token: HoverActivationTokenValue) {
+        lock.lock()
+        if mailbox.pending?.token == token {
+            mailbox.clearPending()
+        }
+        lock.unlock()
     }
 
     /// Ghostty's ack arrived with `active == false` (or an error/timeout)
@@ -109,7 +154,7 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     /// newer accept. Only clears and schedules a projection when `token`
     /// really was the current owner.
     @discardableResult
-    public func inactive(token: HoverActivationTokenValue) -> Bool {
+    private func inactive(token: HoverActivationTokenValue) -> Bool {
         var didClear = false
         let revision: UInt64 = {
             lock.lock()

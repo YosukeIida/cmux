@@ -4,9 +4,9 @@ import Testing
 /// A deterministic task queue standing in for `DispatchQueue.main.async`:
 /// tasks are appended in enqueue order and only run when the test explicitly
 /// drains them (in whatever order the test chooses), never via real-time
-/// `sleep`. This is the scheduler seam the 6 required (B) ExternalHover
+/// `sleep`. This is the scheduler seam the required (B) ExternalHover
 /// coordinator tests use — see final-spec-B-external-hover.md's test
-/// requirements (items 1-3 must use a seam like this, never `sleep`).
+/// requirements (never real-time `sleep`).
 final class DeterministicMainQueue: @unchecked Sendable {
     private(set) var tasks: [() -> Void] = []
 
@@ -67,44 +67,159 @@ struct ExternalHoverOwnerCoordinatorTests {
         )
     }
 
-    // MARK: 1. setter->queueRender ordering: running the render callback
-    // immediately after setPendingThenCallSetter must not observe acceptance
-    // before the mailbox unlocks; only a later, separate acceptActive call
-    // (mirroring Ghostty's ack arriving after the setter returns) makes a
-    // matching `active` become true.
+    /// Drives the full real-world sequence for one candidate: the setter
+    /// call mints `seed`'s token as an OUT PARAMETER (never known in
+    /// advance), then a separate token-only ack activates it — mirroring
+    /// `ghostty_surface_set_external_link_hover`'s out-token followed by
+    /// the `external_link_hover` action callback's `{token, active}`.
+    @discardableResult
+    private func acceptViaRealFlow(
+        _ coordinator: ExternalHoverOwnerCoordinator,
+        seed: UInt64,
+        event: UInt64 = 1,
+        path: String = "/tmp/a"
+    ) -> HoverActivationTokenValue? {
+        let minted = coordinator.callSetterAndRecordPending(
+            event: event,
+            path: path,
+            setterCall: { Self.token(seed) }
+        )
+        guard let minted else { return nil }
+        coordinator.receiveTransition(token: minted, active: true)
+        return minted
+    }
 
-    @Test("The setter call never itself produces acceptance; only a later, separate acceptActive does")
+    // MARK: coordinator API fix — setter out-token order, token-only ack
+
+    @Test("The setter mints the token as an out-parameter; pending is published with THAT token, not a caller-guessed one")
+    func setterOutTokenBecomesPendingToken() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let coordinator = makeCoordinator(queue: queue, recorder: recorder)
+
+        let minted = coordinator.callSetterAndRecordPending(
+            event: 7,
+            path: "/tmp/minted-path"
+        ) {
+            // The real Ghostty call: token is unknowable until this
+            // returns.
+            Self.token(42)
+        }
+
+        #expect(minted == Self.token(42))
+        #expect(coordinator.currentMailbox.pending == .init(event: 7, token: Self.token(42), path: "/tmp/minted-path"))
+        #expect(coordinator.currentMailbox.acceptedOwner == nil)
+    }
+
+    @Test("A setter failure (nil/.zero out-token) leaves any existing pending entry untouched")
+    func setterFailureLeavesExistingPendingUntouched() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let coordinator = makeCoordinator(queue: queue, recorder: recorder)
+
+        _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") { Self.token(1) }
+        #expect(coordinator.currentMailbox.pending == Self.entry(1))
+
+        let failedMint = coordinator.callSetterAndRecordPending(event: 2, path: "/tmp/b") { nil }
+        #expect(failedMint == nil)
+        #expect(coordinator.currentMailbox.pending == Self.entry(1))
+
+        let zeroMint = coordinator.callSetterAndRecordPending(event: 2, path: "/tmp/b") { .zero }
+        #expect(zeroMint == nil)
+        #expect(coordinator.currentMailbox.pending == Self.entry(1))
+    }
+
+    // This is the deterministic race test the (B) wiring review required:
+    // a token-only ack for a token that does NOT match the current pending
+    // candidate must be rejected outright — the callback has no path/event
+    // of its own to fall back on, so a mismatch can only mean the ack is
+    // stale (answering a candidate `pending` has already moved past) or
+    // foreign, and must never promote whatever unrelated entry happens to
+    // be pending.
+    @Test("A token-only ack for a token that doesn't match pending is rejected — never promotes an unrelated pending entry")
+    func mismatchedTokenAckNeverPromotesUnrelatedPending() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let coordinator = makeCoordinator(queue: queue, recorder: recorder)
+
+        _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") { Self.token(1) }
+        #expect(coordinator.currentMailbox.pending == Self.entry(1))
+
+        // An ack for a DIFFERENT token arrives (e.g. a stale ack for a
+        // candidate that has since been superseded, or answering some
+        // other surface's setter call entirely).
+        coordinator.receiveTransition(token: Self.token(99), active: true)
+
+        #expect(coordinator.currentMailbox.acceptedOwner == nil)
+        #expect(coordinator.currentMailbox.pending == Self.entry(1))
+        #expect(queue.count == 0)
+    }
+
+    @Test("A token-only ack matching pending promotes it to accepted owner with its full path/event")
+    func matchingTokenAckPromotesPendingToOwner() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let coordinator = makeCoordinator(queue: queue, recorder: recorder)
+
+        let minted = acceptViaRealFlow(coordinator, seed: 1, event: 5, path: "/tmp/real-path")
+
+        #expect(minted != nil)
+        #expect(coordinator.currentMailbox.acceptedOwner == .init(event: 5, token: Self.token(1), path: "/tmp/real-path"))
+        #expect(coordinator.currentMailbox.pending == nil)
+        queue.drainOneRound()
+        #expect(recorder.applied == [.init(event: 5, token: Self.token(1), path: "/tmp/real-path")])
+    }
+
+    @Test("A false/error ack for a token that matches pending (but never activated) clears pending without becoming owner")
+    func inactiveAckForPendingNeverActivatedClearsPending() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let coordinator = makeCoordinator(queue: queue, recorder: recorder)
+
+        _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") { Self.token(1) }
+        coordinator.receiveTransition(token: Self.token(1), active: false)
+
+        #expect(coordinator.currentMailbox.pending == nil)
+        #expect(coordinator.currentMailbox.acceptedOwner == nil)
+    }
+
+    // MARK: 1. setter->ack ordering: the setter call and the pending write
+    // happen in the same lock section; only a later, separate
+    // `receiveTransition(active: true)` call makes a matching owner appear.
+
+    @Test("The setter call never itself produces acceptance; only a later, separate token-only ack does")
     func setterCallNeverProducesAcceptanceItself() {
         let queue = DeterministicMainQueue()
         let recorder = ProjectionRecorder()
         let coordinator = makeCoordinator(queue: queue, recorder: recorder)
 
         var setterRan = false
-        coordinator.setPendingThenCallSetter(Self.entry(1)) {
+        let minted = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") {
             // The real Ghostty setter call is fire-and-forget from this
             // closure's point of view: it takes ITS OWN renderer mutex
             // internally and returns, without synchronously calling back
             // into the mailbox — so this closure must never itself take
             // the mailbox lock (that would self-deadlock, since
-            // `setPendingThenCallSetter` already holds it here). It only
-            // observes that it ran.
+            // `callSetterAndRecordPending` already holds it here). It only
+            // observes that it ran and mints a token.
             setterRan = true
+            return Self.token(1)
         }
 
         #expect(setterRan)
+        #expect(minted == Self.token(1))
         // Immediately after the setter call returns, nothing has been
-        // accepted yet — `setPendingThenCallSetter` only ever publishes
+        // accepted yet — `callSetterAndRecordPending` only ever publishes
         // `pending`, never `acceptedOwner`. Acceptance is exclusively
-        // `acceptActive`'s job, called separately once Ghostty's ack
-        // actually arrives (mirroring the render loop delivering the
-        // transition after the setter returns, not from inside it).
+        // `receiveTransition(active: true)`'s job, called separately once
+        // Ghostty's ack actually arrives.
         #expect(coordinator.currentMailbox.acceptedOwner == nil)
         #expect(coordinator.currentMailbox.pending == Self.entry(1))
         #expect(queue.count == 0)
 
         // Only now does the "ack" arrive (as a separate call, after the
         // setter returned) and acceptance becomes visible.
-        coordinator.acceptActive(Self.entry(1))
+        coordinator.receiveTransition(token: Self.token(1), active: true)
         #expect(coordinator.currentMailbox.acceptedOwner == Self.entry(1))
     }
 
@@ -117,10 +232,10 @@ struct ExternalHoverOwnerCoordinatorTests {
         let recorder = ProjectionRecorder()
         let coordinator = makeCoordinator(queue: queue, recorder: recorder)
 
-        coordinator.acceptActive(Self.entry(1))
+        acceptViaRealFlow(coordinator, seed: 1)
         #expect(queue.count == 1)
 
-        coordinator.setPendingThenCallSetter(Self.entry(2), setterCall: {})
+        _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/b") { Self.token(2) }
 
         queue.drainOneRound()
         #expect(recorder.applied == [Self.entry(1)])
@@ -132,10 +247,10 @@ struct ExternalHoverOwnerCoordinatorTests {
         let recorder = ProjectionRecorder()
         let coordinator = makeCoordinator(queue: queue, recorder: recorder)
 
-        coordinator.acceptActive(Self.entry(1))
+        acceptViaRealFlow(coordinator, seed: 1)
         // Do NOT drain yet: a second, real owner mutation (a new event
         // clearing this owner) arrives before the first projection runs.
-        coordinator.inactive(token: Self.token(1))
+        coordinator.receiveTransition(token: Self.token(1), active: false)
 
         queue.drainOneRound()
 
@@ -157,9 +272,9 @@ struct ExternalHoverOwnerCoordinatorTests {
         let recorder = ProjectionRecorder()
         let coordinator = makeCoordinator(queue: queue, recorder: recorder)
 
-        coordinator.acceptActive(Self.entry(1)) // T
-        coordinator.acceptActive(Self.entry(2)) // U
-        coordinator.inactive(token: Self.token(2)) // -> none
+        acceptViaRealFlow(coordinator, seed: 1) // T
+        acceptViaRealFlow(coordinator, seed: 2) // U
+        coordinator.receiveTransition(token: Self.token(2), active: false) // -> none
 
         #expect(queue.count == 3)
         let tasks = queue.takeAll()
@@ -178,32 +293,32 @@ struct ExternalHoverOwnerCoordinatorTests {
     // MARK: 4. A delayed inactive(T) after the owner has moved to nil/U
     // must not clear U and must return true.
 
-    @Test("A delayed inactive(T) after owner moved to nil does not resurrect T and returns true")
+    @Test("A delayed inactive ack after owner moved to nil does not resurrect T")
     func delayedInactiveAfterOwnerClearedDoesNotResurrect() {
         let queue = DeterministicMainQueue()
         let recorder = ProjectionRecorder()
         let coordinator = makeCoordinator(queue: queue, recorder: recorder)
 
-        coordinator.acceptActive(Self.entry(1))
-        coordinator.inactive(token: Self.token(1))
+        acceptViaRealFlow(coordinator, seed: 1)
+        coordinator.receiveTransition(token: Self.token(1), active: false)
         #expect(coordinator.currentMailbox.acceptedOwner == nil)
 
-        let result = coordinator.inactive(token: Self.token(1))
-        #expect(result == true)
+        // A delayed retry of the same inactive ack.
+        coordinator.receiveTransition(token: Self.token(1), active: false)
         #expect(coordinator.currentMailbox.acceptedOwner == nil)
     }
 
-    @Test("A delayed inactive(T) after owner moved to U does not clear U and returns true")
+    @Test("A delayed inactive ack after owner moved to U does not clear U")
     func delayedInactiveAfterOwnerMovedToUDoesNotClearU() {
         let queue = DeterministicMainQueue()
         let recorder = ProjectionRecorder()
         let coordinator = makeCoordinator(queue: queue, recorder: recorder)
 
-        coordinator.acceptActive(Self.entry(1)) // T
-        coordinator.acceptActive(Self.entry(2)) // U
+        acceptViaRealFlow(coordinator, seed: 1) // T
+        acceptViaRealFlow(coordinator, seed: 2) // U
 
-        let result = coordinator.inactive(token: Self.token(1)) // stale inactive(T)
-        #expect(result == true)
+        // Stale inactive(T) arrives after U is already owner.
+        coordinator.receiveTransition(token: Self.token(1), active: false)
         #expect(coordinator.currentMailbox.acceptedOwner == Self.entry(2))
     }
 
@@ -216,8 +331,8 @@ struct ExternalHoverOwnerCoordinatorTests {
         let recorder = ProjectionRecorder()
         let coordinator = makeCoordinator(queue: queue, recorder: recorder)
 
-        coordinator.acceptActive(Self.entry(1, path: "/tmp/first"))
-        coordinator.setPendingThenCallSetter(Self.entry(2, path: "/tmp/second"), setterCall: {})
+        acceptViaRealFlow(coordinator, seed: 1, path: "/tmp/first")
+        _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/second") { Self.token(2) }
 
         queue.drainOneRound()
         #expect(recorder.applied == [Self.entry(1, path: "/tmp/first")])
@@ -231,7 +346,7 @@ struct ExternalHoverOwnerCoordinatorTests {
         let recorder = ProjectionRecorder()
         let coordinator = makeCoordinator(queue: queue, recorder: recorder)
 
-        coordinator.acceptActive(Self.entry(1))
+        acceptViaRealFlow(coordinator, seed: 1)
         // teardown immediately after, before the first task drains.
         coordinator.teardown()
 
@@ -247,7 +362,7 @@ struct ExternalHoverOwnerCoordinatorTests {
         let recorder = ProjectionRecorder()
         let coordinator = makeCoordinator(queue: queue, recorder: recorder)
 
-        coordinator.acceptActive(Self.entry(1))
+        acceptViaRealFlow(coordinator, seed: 1)
         queue.drainOneRound()
         #expect(recorder.applied == [Self.entry(1)])
 
