@@ -7127,11 +7127,26 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         }
         let clickedRow = snapshot.lines[cell.row]
 
-        guard let seed = TerminalPathResolver().wrappedPathSeed(
+        let resolver = TerminalPathResolver()
+        guard let seed = resolver.wrappedPathSeed(
             in: clickedRow,
             column: cell.column,
             cwd: cwd
         ) else {
+            // bug B diagnostics (review-slash-boundary-and-codex-comparison.md
+            // §"次に確認すべきもの" item 1) — classify WHY, never changing
+            // wrappedPathSeed's own decision. DEBUG-only and gated
+            // separately from `abort`'s own reason string (which IS built
+            // in every configuration, just never logged outside DEBUG) so
+            // clicked-row CONTENT never gets constructed at all in a
+            // release build, not merely un-logged.
+            #if DEBUG
+            let seedAbsenceReason = resolver.diagnoseSeedAbsence(in: clickedRow, column: cell.column, cwd: cwd)
+            cmuxDebugLog(
+                "link.wrappedPath.prepare noSeed detail reason=\(seedAbsenceReason) cwd=\(cwd) " +
+                "row=\(cell.row) column=\(cell.column) clickedRowContent=\(clickedRow)"
+            )
+            #endif
             return abort("noSeed row=\(cell.row) column=\(cell.column)")
         }
 
@@ -7145,13 +7160,29 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             return abort("noAdjacentRow directions=\(seed.directions)")
         }
 
-        let resolver = TerminalPathResolver()
         guard let candidate = resolver.resolveWrappedCandidate(
             seed: seed,
             previousRow: previousRow,
             nextRow: nextRow,
             cwd: cwd
         ) else {
+            // bug B diagnostics (review §"次に確認すべきもの" item 2/3/4):
+            // per-direction outcome, cwd, and clicked/adjacent row content
+            // — DEBUG-only, same reasoning as above. `diagnoseWrappedCandidate`
+            // re-derives the same decision `resolveWrappedCandidate` just
+            // made, kept instead of discarded (its own doc comment) — no
+            // extra probes beyond what this abort path was already about
+            // to discard the result of.
+            #if DEBUG
+            let outcomes = resolver.diagnoseWrappedCandidate(
+                seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd
+            )
+            cmuxDebugLog(
+                "link.wrappedPath.prepare noCandidate detail outcomes=\(outcomes) cwd=\(cwd) " +
+                "row=\(cell.row) column=\(cell.column) clickedRowContent=\(clickedRow) " +
+                "previousRowContent=\(previousRow ?? "<nil>") nextRowContent=\(nextRow ?? "<nil>")"
+            )
+            #endif
             return abort("noCandidate directions=\(seed.directions)")
         }
 

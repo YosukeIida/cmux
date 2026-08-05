@@ -1241,3 +1241,50 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         #expect("".splitPhysicalViewportRows(expectedRows: 3) == ["", "", ""])
     }
 }
+
+// impl-slashseam-and-diagnostics — bug B diagnostics (issue #8810,
+// review §"次に確認すべきもの" item 1). `diagnoseSeedAbsence` classifies
+// WHY `wrappedPathSeed` returned `nil`, purely for DEBUG dogfood log
+// triage — it never changes what `wrappedPathSeed` itself decides, so
+// each case here double-checks that against the real method too.
+@Suite struct TerminalSeedAbsenceDiagnosisTests {
+    @Test func classifiesColumnOutOfBounds() {
+        let resolver = TerminalPathResolver(fileExists: existsIn([]))
+        #expect(resolver.diagnoseSeedAbsence(in: "short", column: 99, cwd: "/tmp") == "columnOutOfBounds")
+        #expect(resolver.wrappedPathSeed(in: "short", column: 99, cwd: "/tmp") == nil)
+    }
+
+    @Test func classifiesNonASCIIRow() {
+        let resolver = TerminalPathResolver(fileExists: existsIn([]))
+        let row = "/Users/dev/caf\u{e9}proj"
+        #expect(resolver.diagnoseSeedAbsence(in: row, column: 5, cwd: "/tmp") == "nonASCIIRow")
+        #expect(resolver.wrappedPathSeed(in: row, column: 5, cwd: "/tmp") == nil)
+    }
+
+    @Test func classifiesNoBoundaryTouched() {
+        let resolver = TerminalPathResolver(fileExists: existsIn([]))
+        let row = "foo\tbar\tbaz"
+        #expect(resolver.diagnoseSeedAbsence(in: row, column: 4, cwd: "/tmp") == "noBoundaryTouched")
+        #expect(resolver.wrappedPathSeed(in: row, column: 4, cwd: "/tmp") == nil)
+    }
+
+    @Test func classifiesPlainRowLocalHit() {
+        let existingFile = "/tmp/cmux-wrap-row-local.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([existingFile]))
+        #expect(
+            resolver.diagnoseSeedAbsence(in: existingFile, column: 2, cwd: "/tmp")
+                == "rowLocalHitNotExplicitSlashSeam"
+        )
+        #expect(resolver.wrappedPathSeed(in: existingFile, column: 2, cwd: "/tmp") == nil)
+    }
+
+    // The narrow exception itself must NOT be classified as an absence —
+    // `wrappedPathSeed` returns a real (provisional) seed for this shape,
+    // so `diagnoseSeedAbsence` is never even called for it in practice;
+    // this only confirms the two methods' decisions stay in sync.
+    @Test func explicitSlashSeamRowLocalHitIsNotAnAbsence() {
+        let directoryRow = "/Users/dev/project/research/docs/"
+        let resolver = TerminalPathResolver(fileExists: existsIn([directoryRow]))
+        #expect(resolver.wrappedPathSeed(in: directoryRow, column: 5, cwd: "/tmp") != nil)
+    }
+}
