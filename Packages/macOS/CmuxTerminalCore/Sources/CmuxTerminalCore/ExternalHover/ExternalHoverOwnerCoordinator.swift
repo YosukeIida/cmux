@@ -88,14 +88,6 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
         return token
     }
 
-    /// Clears the pending candidate without touching the accepted owner or
-    /// scheduling a projection (nothing accepted changed).
-    public func clearPending() {
-        lock.lock()
-        defer { lock.unlock() }
-        mailbox.clearPending()
-    }
-
     /// The ONLY entry point Ghostty's `external_link_hover` action callback
     /// should call — it carries just `{token, active}`, never a path or
     /// event id, so this is the sole place that ever turns a bare token
@@ -185,20 +177,37 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
         return true
     }
 
-    /// Host-initiated unconditional withdrawal (cwd change, nil hover
-    /// candidate, modifier released, surface visibility lost). Schedules a
-    /// projection of `nil` only if there actually was an owner to clear.
-    public func clearOwnerUnconditionally() {
-        var hadOwner = false
+    /// (B) wiring review Blocking 7 — the ONE shared-withdrawal entry
+    /// point for every host-initiated clear: resolver nil, setter
+    /// rejection, Cmd release, selection/remote/ineligible, cwd change,
+    /// visibility loss, and surface replacement/teardown all route here
+    /// (via the actor's `withdrawCurrentCandidate`, not by calling this
+    /// directly with ad-hoc surrounding logic).
+    ///
+    /// Clears BOTH `pending` and the accepted owner in the SAME mailbox
+    /// critical section — never two separate lock acquisitions (calling
+    /// `clearPending` and a separate `clearOwnerUnconditionally` back to
+    /// back could let an accept land in the gap between them and be
+    /// silently dropped by a clear that no longer matches anything by the
+    /// time it runs). Returns the accepted owner that was cleared, if any,
+    /// so the caller can read its `activationToken` to release the
+    /// matching Ghostty-side override — this method itself never calls any
+    /// Ghostty API. Schedules a projection of `nil` only if there actually
+    /// was an accepted owner to clear.
+    @discardableResult
+    public func withdrawUnconditionally() -> ExternalHoverMailbox.Entry? {
+        var removed: ExternalHoverMailbox.Entry?
         let revision: UInt64 = {
             lock.lock()
             defer { lock.unlock() }
-            hadOwner = mailbox.clearOwnerUnconditionally() != nil
+            mailbox.clearPending()
+            removed = mailbox.clearOwnerUnconditionally()
             return mailbox.ownerRevision
         }()
-        if hadOwner {
+        if removed != nil {
             enqueueProjection(atRevision: revision)
         }
+        return removed
     }
 
     /// Surface teardown: tombstones the mailbox (advances `ownerRevision`

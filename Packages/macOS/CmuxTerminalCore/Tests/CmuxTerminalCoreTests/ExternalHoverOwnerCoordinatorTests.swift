@@ -404,4 +404,40 @@ struct ExternalHoverOwnerCoordinatorTests {
         queue.drainOneRound()
         #expect(recorder.applied == [Self.entry(1), nil])
     }
+
+    // MARK: withdrawUnconditionally (B) wiring review Blocking 7
+
+    @Test("withdrawUnconditionally clears both pending and the accepted owner in one call, returning the removed owner")
+    func withdrawUnconditionallyClearsBothPendingAndOwner() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let coordinator = makeCoordinator(queue: queue, recorder: recorder)
+
+        acceptViaRealFlow(coordinator, seed: 1, path: "/tmp/accepted")
+        _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/pending") { Self.token(2) }
+        #expect(coordinator.currentMailbox.pending != nil)
+        #expect(coordinator.currentMailbox.acceptedOwner != nil)
+
+        let removed = coordinator.withdrawUnconditionally()
+
+        #expect(removed == Self.entry(1, path: "/tmp/accepted"))
+        #expect(coordinator.currentMailbox.pending == nil)
+        #expect(coordinator.currentMailbox.acceptedOwner == nil)
+        queue.drainOneRound()
+        #expect(recorder.applied.last == .some(nil))
+    }
+
+    @Test("withdrawUnconditionally with no accepted owner returns nil and schedules no projection")
+    func withdrawUnconditionallyWithNoOwnerIsANoOp() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let coordinator = makeCoordinator(queue: queue, recorder: recorder)
+
+        _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/pending") { Self.token(1) }
+        let removed = coordinator.withdrawUnconditionally()
+
+        #expect(removed == nil)
+        #expect(coordinator.currentMailbox.pending == nil)
+        #expect(queue.count == 0)
+    }
 }
