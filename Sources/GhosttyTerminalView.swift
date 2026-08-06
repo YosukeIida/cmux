@@ -7133,18 +7133,25 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             column: cell.column,
             cwd: cwd
         ) else {
-            // bug B diagnostics (review-slash-boundary-and-codex-comparison.md
-            // §"次に確認すべきもの" item 1) — classify WHY, never changing
-            // wrappedPathSeed's own decision. DEBUG-only and gated
-            // separately from `abort`'s own reason string (which IS built
-            // in every configuration, just never logged outside DEBUG) so
-            // clicked-row CONTENT never gets constructed at all in a
-            // release build, not merely un-logged.
+            // bug B diagnostics v2 (review-bugB-bare-token-no-slash.md §4)
+            // — classify WHY, never changing wrappedPathSeed's own
+            // decision. DEBUG-only and gated separately from `abort`'s
+            // own reason string (which IS built in every configuration,
+            // just never logged outside DEBUG) so no diagnostic-only
+            // value ever gets constructed at all in a release build, not
+            // merely un-logged. Non-sensitive structured fields come
+            // FIRST and `cwd` LAST: `CMUXDebugLog`'s redactor consumes
+            // the rest of the message once it sees a sensitive key like
+            // `cwd` with no other known field after it
+            // (`DebugEventLog.swift`), so `cwd` earlier in the line was
+            // silently swallowing every field meant to follow it. Raw row
+            // text is never logged at all (only `diagnoseSeedAbsence`'s
+            // classification and the grid geometry).
             #if DEBUG
             let seedAbsenceReason = resolver.diagnoseSeedAbsence(in: clickedRow, column: cell.column, cwd: cwd)
             cmuxDebugLog(
-                "link.wrappedPath.prepare noSeed detail reason=\(seedAbsenceReason) cwd=\(cwd) " +
-                "row=\(cell.row) column=\(cell.column) clickedRowContent=\(clickedRow)"
+                "link.wrappedPath.prepare noSeed detail reason=\(seedAbsenceReason) " +
+                "row=\(cell.row) column=\(cell.column) gridColumns=\(metrics.columns) cwd=\(cwd)"
             )
             #endif
             return abort("noSeed row=\(cell.row) column=\(cell.column)")
@@ -7160,27 +7167,29 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             return abort("noAdjacentRow directions=\(seed.directions)")
         }
 
-        guard let candidate = resolver.resolveWrappedCandidate(
-            seed: seed,
-            previousRow: previousRow,
-            nextRow: nextRow,
-            cwd: cwd
-        ) else {
-            // bug B diagnostics (review §"次に確認すべきもの" item 2/3/4):
-            // per-direction outcome, cwd, and clicked/adjacent row content
-            // — DEBUG-only, same reasoning as above. `diagnoseWrappedCandidate`
-            // re-derives the same decision `resolveWrappedCandidate` just
-            // made, kept instead of discarded (its own doc comment) — no
-            // extra probes beyond what this abort path was already about
-            // to discard the result of.
+        // bug B diagnostics v2 — one evaluation covers both the real
+        // decision and (on the abort path below) the DEBUG diagnostic;
+        // `resolveWrappedCandidate`/`diagnoseWrappedCandidate` calls
+        // would otherwise each re-run the same per-direction filesystem
+        // probes independently.
+        let evaluation = resolver.evaluateWrappedCandidate(
+            seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd
+        )
+        guard let candidate = evaluation.candidate else {
+            // Shape-only diagnostic (never raw row/token/fragment text) —
+            // structured fields first, `cwd` last, same redaction reason
+            // as the `noSeed` case above. `outcomes` (already computed by
+            // `evaluation` above) and `diagnoseCandidateShape` are logged
+            // together; the latter is its own bounded pass (see its doc)
+            // since it continues past guards `evaluation` itself stopped
+            // at, which is a different computation, not a duplicate of it.
             #if DEBUG
-            let outcomes = resolver.diagnoseWrappedCandidate(
-                seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd
+            let shape = resolver.diagnoseCandidateShape(
+                seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd,
+                cellRow: cell.row, cellColumn: cell.column, gridColumns: Int(metrics.columns)
             )
             cmuxDebugLog(
-                "link.wrappedPath.prepare noCandidate detail outcomes=\(outcomes) cwd=\(cwd) " +
-                "row=\(cell.row) column=\(cell.column) clickedRowContent=\(clickedRow) " +
-                "previousRowContent=\(previousRow ?? "<nil>") nextRowContent=\(nextRow ?? "<nil>")"
+                "link.wrappedPath.prepare noCandidate detail outcomes=\(evaluation.outcomes) shape=\(shape) cwd=\(cwd)"
             )
             #endif
             return abort("noCandidate directions=\(seed.directions)")
