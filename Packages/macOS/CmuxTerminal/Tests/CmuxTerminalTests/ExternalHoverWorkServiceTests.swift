@@ -31,6 +31,13 @@ import CmuxTerminalCore
         var setterCalls = 0
         var clearCalls = 0
         var clearedTokens: [HoverActivationTokenValue] = []
+        // (C) diagnostics — the exact `hostEventID` each `callSetter`
+        // invocation received, so a test can assert a rejected setter
+        // and a later render-triggered drain were attributed to the
+        // SAME event.
+        var setterHostEventIDs: [UInt64] = []
+        var drainCalls = 0
+        var drainedLifetimeSurfaces: [RuntimeSurfaceLifetimeID] = []
     }
 
     private func makeRequest(
@@ -39,7 +46,8 @@ import CmuxTerminalCore
         coordinator: ExternalHoverOwnerCoordinator,
         surface: ghostty_surface_t,
         cell: ExternalHoverGridCell,
-        requestGeneration: UInt64
+        requestGeneration: UInt64,
+        surfaceSerial: UInt64 = 0
     ) -> ExternalHoverWorkRequest {
         .init(
             lifetimeID: lifetimeID,
@@ -49,15 +57,23 @@ import CmuxTerminalCore
             viewportRowCount: 10,
             cwd: "/tmp",
             mirror: mirror,
-            coordinator: coordinator
+            coordinator: coordinator,
+            surfaceSerial: surfaceSerial
         )
     }
 
+    /// (C) diagnostics — a deterministic drain double: `entriesToReturn`
+    /// is drained exactly once (subsequent calls return empty), and
+    /// `droppedCountCumulative` is whatever the test configures — tests
+    /// that need to observe delta-across-drains configure a
+    /// `@Sendable` mutable box themselves rather than using this
+    /// convenience.
     private func makeService(
         teardownCoordinator: TerminalSurfaceRuntimeTeardownCoordinator,
         counts: CallCounts,
         onRead: (@Sendable () -> Void)? = nil,
-        setterResult: HoverActivationTokenValue? = HoverActivationTokenValue(bits: (1, 1, 1, 1))
+        setterResult: HoverActivationTokenValue? = HoverActivationTokenValue(bits: (1, 1, 1, 1)),
+        drainDiagnostics: @escaping ExternalHoverWorkService.DrainDiagnostics = { _, _ in (entries: [], droppedCountCumulative: 0) }
     ) -> ExternalHoverWorkService {
         ExternalHoverWorkService(
             teardownCoordinator: teardownCoordinator,
@@ -67,13 +83,19 @@ import CmuxTerminalCore
                 onRead?()
                 return Self.physicalRowsText
             },
-            callSetter: { _, _, _, _, _ in
+            callSetter: { _, _, _, _, _, hostEventID in
                 counts.setterCalls += 1
+                counts.setterHostEventIDs.append(hostEventID)
                 return setterResult
             },
             callClear: { _, token in
                 counts.clearCalls += 1
                 counts.clearedTokens.append(token)
+            },
+            drainDiagnostics: { lease, capacity in
+                counts.drainCalls += 1
+                counts.drainedLifetimeSurfaces.append(lease.lifetimeID)
+                return drainDiagnostics(lease, capacity)
             }
         )
     }
@@ -218,13 +240,19 @@ import CmuxTerminalCore
                 counts.reads += 1
                 return returnResolvable.withLock { $0 } ? Self.physicalRowsText : "\n\n\n"
             },
-            callSetter: { _, _, _, _, _ in
+            callSetter: { _, _, _, _, _, hostEventID in
                 counts.setterCalls += 1
+                counts.setterHostEventIDs.append(hostEventID)
                 return HoverActivationTokenValue(bits: (1, 1, 1, 1))
             },
             callClear: { _, token in
                 counts.clearCalls += 1
                 counts.clearedTokens.append(token)
+            },
+            drainDiagnostics: { lease, _ in
+                counts.drainCalls += 1
+                counts.drainedLifetimeSurfaces.append(lease.lifetimeID)
+                return (entries: [], droppedCountCumulative: 0)
             }
         )
 
@@ -419,5 +447,252 @@ import CmuxTerminalCore
         let cacheAfterClick = await service.debugCache(for: lifetimeID)
         #expect(cacheAfterClick?.path == Self.existingPath)
         #expect(counts.reads == 1, "the click-path resolution above must not have gone through the hover actor's read closure")
+    }
+
+    // (C) ExternalHover diagnostics — design-hover-diagnostics-v4-final.md
+    // §8's drain-liveness tests, plus supporting structured-reason/
+    // droppedDelta unit tests. See each test's doc for which of the 6
+    // required liveness scenarios it maps to; #3 (Cmd release) and part
+    // of #2 (the Zig-side renderQueueFailed sub-case) are additionally
+    // covered at the Zig unit level (`renderer/link.zig`'s
+    // `ExternalHoverDiagRing`/`ExternalHover` tests) since there is no
+    // lightweight `Surface` test fixture in this codebase to drive that
+    // side end to end — the same convention `setExternalLinkHover`/
+    // `clearExternalLinkHover` themselves already follow (zero direct
+    // Zig tests; only their extractable pure pieces are tested).
+
+    /// Drain liveness #1: "setter accepted → first render invalid →
+    /// transition なし" — even with no further mouse/render activity, a
+    /// direct render-trigger drain call must be able to reach whatever
+    /// entries the ring is holding. Proves `drainForRenderTrigger` (the
+    /// production render-trigger entry point `GhosttyNSView`'s frame
+    /// delivery handler calls) genuinely reaches the drain closure and
+    /// reports "entries recovered" — independent of any transition ever
+    /// having arrived.
+    @Test func drainForRenderTriggerRecoversEntriesWithNoTransitionOrFurtherInput() async {
+        let coordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+
+        let service = makeService(
+            teardownCoordinator: coordinator, counts: counts,
+            drainDiagnostics: { _, _ in
+                (
+                    entries: [ExternalHoverDiagEntryValue(event: 1, source: 3, reason: 0, verdict: 4, flags: 1, seq: 0)],
+                    droppedCountCumulative: 0
+                )
+            }
+        )
+
+        let drained = await service.drainForRenderTrigger(lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 7)
+        #expect(drained, "a render-trigger drain that finds entries must report they were recovered")
+        #expect(counts.drainCalls == 1)
+        #expect(counts.drainedLifetimeSurfaces == [lifetimeID])
+    }
+
+    /// A render-trigger drain that finds NOTHING must report `false` (so
+    /// the caller keeps its render demand retained and tries again on
+    /// the next frame) rather than silently looking identical to
+    /// success.
+    @Test func drainForRenderTriggerReportsFalseWhenNothingToRecoverYet() async {
+        let coordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let service = makeService(teardownCoordinator: coordinator, counts: counts)
+
+        let drained = await service.drainForRenderTrigger(lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1)
+        #expect(!drained)
+    }
+
+    /// Drain liveness #2 (Swift-side half): a rejected setter call and an
+    /// accepted one both thread the SAME `hostEventID` (== the request's
+    /// own `requestGeneration`) into `callSetter` — the precondition that
+    /// makes "reject reason and a post-accept `renderQueueFailed`
+    /// side-failure are attributable to the same `(surfaceSerial, event)`"
+    /// hold on the Zig side (both branches read the identical
+    /// `host_event_id` C parameter — see `Surface.setExternalLinkHover`).
+    @Test func setterCallAlwaysReceivesTheRequestsOwnEventIDRegardlessOfAcceptOrReject() async {
+        let coordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let mirror = HoverCallbackMirror()
+        let mailboxCoordinator = Self.makeCoordinator()
+
+        // Accepted case.
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 42, eligible: true, visible: true))
+        let acceptingService = makeService(teardownCoordinator: coordinator, counts: counts, setterResult: HoverActivationTokenValue(bits: (1, 1, 1, 1)))
+        await acceptingService.submit(makeRequest(
+            lifetimeID: lifetimeID, mirror: mirror, coordinator: mailboxCoordinator,
+            surface: surface, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 42
+        )).value
+        #expect(counts.setterHostEventIDs == [42])
+
+        // Rejected case, same request generation semantics — a fresh
+        // lifetime avoids the same-range cache short-circuit.
+        let secondLifetime = Self.makeLifetime()
+        mirror.publish(.init(lifetimeID: secondLifetime, hoverEventID: 99, eligible: true, visible: true))
+        let rejectingCounts = CallCounts()
+        let rejectingService = makeService(teardownCoordinator: coordinator, counts: rejectingCounts, setterResult: nil)
+        await rejectingService.submit(makeRequest(
+            lifetimeID: secondLifetime, mirror: mirror, coordinator: Self.makeCoordinator(),
+            surface: surface, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 99
+        )).value
+        #expect(rejectingCounts.setterHostEventIDs == [99])
+    }
+
+    /// Drain liveness #4: two different lifetimes (standing in for two
+    /// surfaces) that happen to share the exact same `requestGeneration`
+    /// ("event") value never cross-contaminate each other's cache,
+    /// dropped-count bookkeeping, or drain attribution.
+    @Test func twoLifetimesSharingTheSameEventValueNeverMixLifecycles() async {
+        let coordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let lifetimeA = Self.makeLifetime()
+        let lifetimeB = Self.makeLifetime()
+        let surfaceA = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        let surfaceB = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surfaceA.deallocate(); surfaceB.deallocate() }
+        let mirrorA = HoverCallbackMirror()
+        let mirrorB = HoverCallbackMirror()
+        let coordinatorA = Self.makeCoordinator()
+        let coordinatorB = Self.makeCoordinator()
+
+        // Both surfaces' event counters happen to read the same value —
+        // exactly the collision design v4 §1 says `surfaceSerial` exists
+        // to disambiguate in the LOG, but the actor's own per-lifetime
+        // keying must already be immune to it regardless of logging.
+        mirrorA.publish(.init(lifetimeID: lifetimeA, hoverEventID: 5, eligible: true, visible: true))
+        mirrorB.publish(.init(lifetimeID: lifetimeB, hoverEventID: 5, eligible: true, visible: true))
+
+        let service = makeService(
+            teardownCoordinator: coordinator, counts: counts,
+            drainDiagnostics: { lease, _ in
+                // Distinct cumulative dropped counts per lifetime, so a
+                // cross-contaminated `previousDroppedCountByLifetime` key
+                // would show up as one lifetime observing the other's value.
+                let cumulative: UInt64 = lease.lifetimeID == lifetimeA ? 3 : 11
+                return (entries: [], droppedCountCumulative: cumulative)
+            }
+        )
+
+        await service.submit(makeRequest(
+            lifetimeID: lifetimeA, mirror: mirrorA, coordinator: coordinatorA,
+            surface: surfaceA, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 5
+        )).value
+        await service.submit(makeRequest(
+            lifetimeID: lifetimeB, mirror: mirrorB, coordinator: coordinatorB,
+            surface: surfaceB, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 5
+        )).value
+
+        let cacheA = await service.debugCache(for: lifetimeA)
+        let cacheB = await service.debugCache(for: lifetimeB)
+        #expect(cacheA?.path == Self.existingPath)
+        #expect(cacheB?.path == Self.existingPath)
+        #expect(await service.debugPreviousDroppedCount(for: lifetimeA) == 3)
+        #expect(await service.debugPreviousDroppedCount(for: lifetimeB) == 11)
+    }
+
+    /// Drain liveness #5: ring overflow's `droppedDelta` is derived
+    /// against the PREVIOUS drain's cumulative value, so an unchanged
+    /// cumulative count across two consecutive drains reports zero new
+    /// drops the second time — a missing/dropped entry is never
+    /// misread as "nothing was ever dropped" (no entries + no delta
+    /// looking identical to "fully caught up"), and an already-reported
+    /// drop batch is never re-reported.
+    @Test func droppedCountIsTrackedPerLifetimeAndOnlyGrowsOnGenuinelyNewDrops() async {
+        let coordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+
+        let cumulative = OSAllocatedUnfairLock(initialState: UInt64(3))
+        let service = makeService(
+            teardownCoordinator: coordinator, counts: counts,
+            drainDiagnostics: { _, _ in (entries: [], droppedCountCumulative: cumulative.withLock { $0 }) }
+        )
+
+        _ = await service.drainForRenderTrigger(lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1)
+        #expect(await service.debugPreviousDroppedCount(for: lifetimeID) == 3)
+
+        // No NEW drops between drains — the ring's cumulative value is
+        // unchanged.
+        _ = await service.drainForRenderTrigger(lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1)
+        #expect(await service.debugPreviousDroppedCount(for: lifetimeID) == 3, "an unchanged cumulative count must not be re-added")
+
+        // A genuinely new overflow batch bumps the cumulative value —
+        // the tracked previous value must advance to match, not stay
+        // pinned at the old one.
+        cumulative.withLock { $0 = 9 }
+        _ = await service.drainForRenderTrigger(lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1)
+        #expect(await service.debugPreviousDroppedCount(for: lifetimeID) == 9)
+    }
+
+    /// Structured-reason/currentness classification: `CurrentnessVerdict`
+    /// independently distinguishes every drop reason design v4 §6.1
+    /// requires — never collapsing them into one generic "stale" outcome
+    /// — from a SINGLE mirror snapshot capture, matching the guard's own
+    /// decision exactly (the same call this test makes is what
+    /// `isCurrent` uses internally).
+    @Test func currentnessVerdictClassifiesEachDropReasonIndependently() async {
+        let lifetimeID = Self.makeLifetime()
+        let otherLifetime = Self.makeLifetime()
+        let mirror = HoverCallbackMirror()
+        let coordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let mailboxCoordinator = Self.makeCoordinator()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let counts = CallCounts()
+        let service = makeService(teardownCoordinator: coordinator, counts: counts)
+
+        func request(generation: UInt64) -> ExternalHoverWorkRequest {
+            makeRequest(
+                lifetimeID: lifetimeID, mirror: mirror, coordinator: mailboxCoordinator,
+                surface: surface, cell: ExternalHoverGridCell(row: 0, column: 0), requestGeneration: generation
+            )
+        }
+
+        // Lifetime mismatch: mirror published for a DIFFERENT lifetime.
+        mirror.publish(.init(lifetimeID: otherLifetime, hoverEventID: 1, eligible: true, visible: true))
+        var verdict = await service.currentnessVerdict(request(generation: 1))
+        #expect(verdict == .dropped(reason: "lifetimeMismatch"))
+
+        // Event mismatch: right lifetime, stale generation.
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 2, eligible: true, visible: true))
+        verdict = await service.currentnessVerdict(request(generation: 1))
+        #expect(verdict == .dropped(reason: "eventMismatch"))
+
+        // Ineligible.
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: false, visible: true))
+        verdict = await service.currentnessVerdict(request(generation: 1))
+        #expect(verdict == .dropped(reason: "ineligible"))
+
+        // Not visible.
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: true, visible: false))
+        verdict = await service.currentnessVerdict(request(generation: 1))
+        #expect(verdict == .dropped(reason: "notVisible"))
+
+        // Closed lifetime — checked before the mirror at all.
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: true, visible: true))
+        await service.invalidateSurface(lifetimeID).value
+        verdict = await service.currentnessVerdict(request(generation: 1))
+        #expect(verdict == .dropped(reason: "closedLifetime"))
+
+        // Everything matches (a fresh lifetime, since the one above is
+        // now permanently closed): current.
+        let freshLifetime = Self.makeLifetime()
+        mirror.publish(.init(lifetimeID: freshLifetime, hoverEventID: 1, eligible: true, visible: true))
+        let freshRequest = makeRequest(
+            lifetimeID: freshLifetime, mirror: mirror, coordinator: mailboxCoordinator,
+            surface: surface, cell: ExternalHoverGridCell(row: 0, column: 0), requestGeneration: 1
+        )
+        verdict = await service.currentnessVerdict(freshRequest)
+        #expect(verdict == .current)
     }
 }

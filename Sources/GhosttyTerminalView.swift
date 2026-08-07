@@ -415,7 +415,7 @@ class GhosttyApp {
             guard let ptr = text.text, text.text_len > 0 else { return "" }
             return String(decoding: Data(bytes: ptr, count: Int(text.text_len)), as: UTF8.self)
         },
-        callSetter: { lease, topRow, rowCount, text, ranges in
+        callSetter: { lease, topRow, rowCount, text, ranges, hostEventID in
             let cRanges = ranges.map {
                 ghostty_external_hover_cell_range_s(row: $0.row, start_column: $0.startColumn, end_column: $0.endColumn)
             }
@@ -432,7 +432,8 @@ class GhosttyApp {
                             byteCount,
                             rangesBuf.baseAddress,
                             rangesBuf.count,
-                            tokenBuf.baseAddress
+                            tokenBuf.baseAddress,
+                            hostEventID
                         )
                     }
                 }
@@ -448,6 +449,27 @@ class GhosttyApp {
             bits.withUnsafeBufferPointer { buf in
                 ghostty_surface_clear_external_link_hover(lease.surface, buf.baseAddress)
             }
+        },
+        // cmux fork: (C) ExternalHover diagnostics — the fourth (and
+        // last) place this file calls a raw `ghostty_surface_*` C
+        // function for hover; see the type doc above.
+        drainDiagnostics: { lease, capacity in
+            var buffer = [ghostty_external_hover_diag_entry_s](
+                repeating: ghostty_external_hover_diag_entry_s(), count: capacity
+            )
+            var droppedCumulative: UInt64 = 0
+            let count: Int = buffer.withUnsafeMutableBufferPointer { buf in
+                Int(ghostty_surface_drain_external_hover_diagnostics(
+                    lease.surface, buf.baseAddress, buf.count, &droppedCumulative
+                ))
+            }
+            let entries = buffer.prefix(count).map { raw in
+                ExternalHoverDiagEntryValue(
+                    event: raw.event, source: raw.source, reason: raw.reason,
+                    verdict: raw.verdict, flags: raw.flags, seq: raw.seq
+                )
+            }
+            return (entries: entries, droppedCountCumulative: droppedCumulative)
         }
     )
 
@@ -3737,6 +3759,12 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         }
         return UserDefaults.standard.bool(forKey: "cmuxFocusDebug")
     }()
+    // cmux fork: (C) ExternalHover diagnostics — design v4 §1's
+    // `surfaceSerial`: a debug-only, process-local monotonic id
+    // disambiguating `event` values across surfaces in one shared debug
+    // log. Never crosses into Ghostty (the C ABI's `host_event_id` is
+    // `hoverEventID` alone) — purely a host-side logging convenience.
+    private static let externalHoverSurfaceSerialCounter = AtomicUInt64Value(0)
     internal enum DropPlan: Equatable {
         case insertText(String)
         case uploadFiles([URL])
@@ -3945,6 +3973,54 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
                 object: self
             )
         }
+        if reasons.contains(.externalHoverDiagnostics) {
+            drainExternalHoverDiagnosticsOnRenderTrigger()
+        }
+    }
+
+    /// (C) ExternalHover diagnostics — design v4 §3.4's "render 後"
+    /// trigger. Runs on the main actor (this method is only ever reached
+    /// from `flushRenderedFrameUpdate`, itself always main-thread). Hops
+    /// into `ExternalHoverWorkService`'s actor to drain through the SAME
+    /// lease discipline every other C access uses — never a raw
+    /// `ghostty_surface_drain_external_hover_diagnostics` call from here
+    /// directly, since a concurrent teardown could otherwise race this
+    /// main-thread read against `ghostty_surface_free`.
+    private func drainExternalHoverDiagnosticsOnRenderTrigger() {
+        guard ExternalHoverDiagnosticsGate.isEnabled,
+              let surface, let terminalSurface else { return }
+        let lifetimeID = RuntimeSurfaceLifetimeID(
+            surfaceID: terminalSurface.id,
+            runtimeSurfaceGeneration: terminalSurface.runtimeSurfaceGeneration
+        )
+        let serial = externalHoverSurfaceSerial
+        Task { [weak self] in
+            let drained = await GhosttyApp.externalHoverWorkService.drainForRenderTrigger(
+                lifetimeID: lifetimeID,
+                surface: ExternalHoverRenderTriggerSurface(surface),
+                surfaceSerial: serial
+            )
+            if drained {
+                self?.setExternalHoverDiagnosticsRenderTrackingActive(false)
+            }
+        }
+    }
+
+    /// (C) ExternalHover diagnostics — retains/releases
+    /// `externalHoverDiagnosticsRenderDemand` exactly like
+    /// `setKeyboardCopyModeRenderedFrameTrackingActive` retains/releases
+    /// its own demand: idempotent retain (a second `true` while already
+    /// retained is a no-op), idempotent release.
+    private func setExternalHoverDiagnosticsRenderTrackingActive(_ active: Bool) {
+        if active {
+            if externalHoverDiagnosticsRenderDemandRelease == nil {
+                let retention = externalHoverDiagnosticsRenderDemand.retain()
+                externalHoverDiagnosticsRenderDemandRelease = { retention.release() }
+            }
+            return
+        }
+        externalHoverDiagnosticsRenderDemandRelease?()
+        externalHoverDiagnosticsRenderDemandRelease = nil
     }
 
     var desiredFocus: Bool = false
@@ -3977,6 +4053,9 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     // from the renderer-callback path.
     fileprivate let hoverCallbackMirror = HoverCallbackMirror()
     private let externalHoverRecomputeScheduler = MainActorDeferredActionScheduler()
+    // (C) ExternalHover diagnostics — this surface's own serial. See
+    // `Self.externalHoverSurfaceSerialCounter`'s doc.
+    private let externalHoverSurfaceSerial: UInt64 = GhosttyNSView.externalHoverSurfaceSerialCounter.wrappingIncrementRelaxed()
     // Pure reducer (see `TerminalHoverIndicatorState`'s own doc) — the
     // sole owner of "which mechanism is currently displayed" and "what
     // native result is being held back while external is active". This
@@ -3986,8 +4065,15 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     private var hoverIndicatorState = TerminalHoverIndicatorState()
     fileprivate lazy var externalHoverOwnerCoordinator = ExternalHoverOwnerCoordinator(
         scheduler: { DispatchQueue.main.async(execute: $0) },
-        project: { [weak self] entry in self?.applyExternalHoverProjection(entry) }
+        project: { [weak self] entry in self?.applyExternalHoverProjection(entry) },
+        manageDiagnosticsRenderDemand: { [weak self] active in
+            DispatchQueue.main.async { self?.setExternalHoverDiagnosticsRenderTrackingActive(active) }
+        }
     )
+    // (C) ExternalHover diagnostics — the "render 後" trigger's demand
+    // counter/retention. See `setExternalHoverDiagnosticsRenderTrackingActive`.
+    private let externalHoverDiagnosticsRenderDemand = RenderDemandCounter()
+    private var externalHoverDiagnosticsRenderDemandRelease: (() -> Void)?
     private var keyboardCopyModeConsumedKeyUps: Set<UInt16> = []
     private var imeConsumedKeyUps: Set<UInt16> = []
     private var keyboardCopyModeInputState = TerminalKeyboardCopyModeInputState()
@@ -4093,6 +4179,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             renderDemand: GhosttyApp.renderedFrameNotificationDemand,
             localRenderDemand: localRenderedFrameNotificationDemand,
             keyboardCopyModeCursorDemand: keyboardCopyModeRenderedFrameDemand,
+            externalHoverDiagnosticsDemand: externalHoverDiagnosticsRenderDemand,
             receiver: self
         )
         metalLayer.pixelFormat = .bgra8Unorm
@@ -6883,44 +6970,65 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             Self.externalHoverSignposter.endInterval("externalHoverRecompute", interval)
             #endif
         }
+        // (C) diagnostics — design v4 §5's `recompute` stage. Logs the
+        // SAME `reason` string `clearExternalHoverCandidate` already
+        // receives — no separate diagnostic classification, per guard 1's
+        // spirit of never re-deriving a reason a production path already
+        // decided.
+        func abortRecompute(_ reason: String) {
+            #if DEBUG
+            if ExternalHoverDiagnosticsGate.isEnabled {
+                cmuxDebugLog(
+                    "stage=recompute surfaceSerial=\(externalHoverSurfaceSerial) event=\(hoverEventID) " +
+                    "outcome=aborted reason=\(reason)"
+                )
+            }
+            #endif
+            clearExternalHoverCandidate(reason: reason)
+            finish()
+        }
 
         guard let surface, let terminalSurface else {
-            clearExternalHoverCandidate(reason: "noSurface")
-            finish()
+            abortRecompute("noSurface")
             return
         }
         guard let point = preferredPointerPoint() else {
-            clearExternalHoverCandidate(reason: "noPoint")
-            finish()
+            abortRecompute("noPoint")
             return
         }
         let modifierFlags = NSEvent.modifierFlags
         guard modifierFlags.contains(.command) else {
-            clearExternalHoverCandidate(reason: "cmdReleased")
-            finish()
+            abortRecompute("cmdReleased")
             return
         }
         guard !shouldSuppressCommandPathHover(for: modifierFlags) else {
-            clearExternalHoverCandidate(reason: "selectionActive")
-            finish()
+            abortRecompute("selectionActive")
             return
         }
         guard let workspace = terminalSurface.owningWorkspace(),
               workspace.canResolveTerminalPathsAgainstLocalFilesystem(surfaceID: terminalSurface.id) else {
-            clearExternalHoverCandidate(reason: "remote")
-            finish()
+            abortRecompute("remote")
             return
         }
         guard let metrics = currentGridMetrics(), let cell = gridCell(at: point, metrics: metrics) else {
-            clearExternalHoverCandidate(reason: "noCell")
-            finish()
+            abortRecompute("noCell")
             return
         }
         guard let cwd = resolvedWordPathWorkingDirectory(workspace: workspace, terminalSurface: terminalSurface) else {
-            clearExternalHoverCandidate(reason: "noCwd")
-            finish()
+            abortRecompute("noCwd")
             return
         }
+        #if DEBUG
+        if ExternalHoverDiagnosticsGate.isEnabled {
+            cmuxDebugLog(
+                "stage=recompute surfaceSerial=\(externalHoverSurfaceSerial) event=\(hoverEventID) outcome=accepted"
+            )
+            cmuxDebugLog(
+                "stage=request surfaceSerial=\(externalHoverSurfaceSerial) event=\(hoverEventID) " +
+                "cellRow=\(cell.row) cellColumn=\(cell.column) viewportRows=\(metrics.rows) cwdLength=\(cwd.count)"
+            )
+        }
+        #endif
 
         let lifetimeID = RuntimeSurfaceLifetimeID(
             surfaceID: terminalSurface.id,
@@ -6934,7 +7042,8 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             viewportRowCount: UInt32(metrics.rows),
             cwd: cwd,
             mirror: hoverCallbackMirror,
-            coordinator: externalHoverOwnerCoordinator
+            coordinator: externalHoverOwnerCoordinator,
+            surfaceSerial: externalHoverSurfaceSerial
         )
         let task = GhosttyApp.externalHoverWorkService.submit(request)
         #if DEBUG
@@ -6968,7 +7077,8 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             viewportRowCount: 1,
             cwd: "",
             mirror: hoverCallbackMirror,
-            coordinator: externalHoverOwnerCoordinator
+            coordinator: externalHoverOwnerCoordinator,
+            surfaceSerial: externalHoverSurfaceSerial
         )
         Task { [weak self] in
             await GhosttyApp.externalHoverWorkService.withdrawCurrentCandidate(request: request, reason: reason)
@@ -8391,6 +8501,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     }
     deinit {
         keyboardCopyModeRenderedFrameDemandRelease?()
+        externalHoverDiagnosticsRenderDemandRelease?()
         selectionAccessibilitySignal.finish()
         if titleUpdateSurfaceKey != nil {
             titleUpdateIngress.retireCurrentAttachment()

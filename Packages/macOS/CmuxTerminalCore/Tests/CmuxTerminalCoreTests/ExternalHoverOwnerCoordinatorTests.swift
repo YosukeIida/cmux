@@ -1,4 +1,5 @@
 import Testing
+import os
 @testable import CmuxTerminalCore
 
 /// A deterministic task queue standing in for `DispatchQueue.main.async`:
@@ -439,5 +440,67 @@ struct ExternalHoverOwnerCoordinatorTests {
         #expect(removed == nil)
         #expect(coordinator.currentMailbox.pending == nil)
         #expect(queue.count == 0)
+    }
+
+    // (C) ExternalHover diagnostics — `manageDiagnosticsRenderDemand`
+    // (design v4 §3.4's "render 後" trigger retention). Called OUTSIDE
+    // the mailbox lock, same discipline as `scheduler`/`project`, and
+    // ONLY on a successful mint — a rejected setter never creates an
+    // activation for a later render pass to validate, so there is
+    // nothing for the render trigger to wait for.
+
+    @Test("manageDiagnosticsRenderDemand fires true on a successful mint")
+    func manageDiagnosticsRenderDemandFiresOnSuccessfulMint() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let demandCalls = OSAllocatedUnfairLock(initialState: [Bool]())
+        let coordinator = ExternalHoverOwnerCoordinator(
+            scheduler: { queue.schedule($0) },
+            project: { recorder.record($0) },
+            manageDiagnosticsRenderDemand: { active in demandCalls.withLock { $0.append(active) } }
+        )
+
+        let minted = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") { Self.token(1) }
+
+        #expect(minted != nil)
+        #expect(demandCalls.withLock { $0 } == [true])
+    }
+
+    @Test("manageDiagnosticsRenderDemand never fires on a rejected setter call")
+    func manageDiagnosticsRenderDemandDoesNotFireOnRejection() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let demandCalls = OSAllocatedUnfairLock(initialState: [Bool]())
+        let coordinator = ExternalHoverOwnerCoordinator(
+            scheduler: { queue.schedule($0) },
+            project: { recorder.record($0) },
+            manageDiagnosticsRenderDemand: { active in demandCalls.withLock { $0.append(active) } }
+        )
+
+        let rejectedNil = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") { nil }
+        let rejectedZero = coordinator.callSetterAndRecordPending(event: 2, path: "/tmp/b") { .zero }
+
+        #expect(rejectedNil == nil)
+        #expect(rejectedZero == nil)
+        #expect(demandCalls.withLock { $0 }.isEmpty, "a rejected setter call must never retain render demand")
+    }
+
+    @Test("manageDiagnosticsRenderDemand runs after the mailbox lock releases, not inside setterCall")
+    func manageDiagnosticsRenderDemandRunsOutsideTheLock() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let order = OSAllocatedUnfairLock(initialState: [String]())
+        let coordinator = ExternalHoverOwnerCoordinator(
+            scheduler: { queue.schedule($0) },
+            project: { recorder.record($0) },
+            manageDiagnosticsRenderDemand: { _ in order.withLock { $0.append("demand") } }
+        )
+
+        _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") {
+            order.withLock { $0.append("setterCall") }
+            return Self.token(1)
+        }
+
+        #expect(order.withLock { $0 } == ["setterCall", "demand"], "the demand callback must run after setterCall/the mailbox write, never interleaved with it")
     }
 }

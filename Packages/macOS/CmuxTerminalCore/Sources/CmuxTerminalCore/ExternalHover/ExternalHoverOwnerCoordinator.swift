@@ -25,12 +25,22 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     public typealias MainTask = () -> Void
     public typealias Scheduler = (@escaping MainTask) -> Void
     public typealias Project = (ExternalHoverMailbox.Entry?) -> Void
+    /// (C) ExternalHover diagnostics — retains (`true`) or releases
+    /// (`false`) the surface's `externalHoverDiagnostics` render demand
+    /// (design v4 §3.4's "render 後" trigger). Called OUTSIDE the mailbox
+    /// lock, same discipline as `scheduler`/`project`. Production callers
+    /// hop to main inside this closure themselves (it may be invoked from
+    /// any isolation — `callSetterAndRecordPending` runs on
+    /// `ExternalHoverWorkService`'s actor, not necessarily the main
+    /// actor); tests pass a synchronous recorder.
+    public typealias ManageDiagnosticsRenderDemand = (Bool) -> Void
 
     private let lock = NSLock()
     private var mailbox = ExternalHoverMailbox()
 
     private let scheduler: Scheduler
     private let project: Project
+    private let manageDiagnosticsRenderDemand: ManageDiagnosticsRenderDemand
 
     /// - Parameters:
     ///   - scheduler: Enqueues a main-thread task. Production callers pass
@@ -41,9 +51,17 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     ///   - project: Applies an accepted-owner snapshot (or `nil`) to the
     ///     view. Always called from a task the `scheduler` ran, never
     ///     synchronously from any of this type's own methods.
-    public init(scheduler: @escaping Scheduler, project: @escaping Project) {
+    ///   - manageDiagnosticsRenderDemand: See the typealias doc. Defaults
+    ///     to a no-op so existing call sites/tests that don't care about
+    ///     (C) diagnostics are unaffected.
+    public init(
+        scheduler: @escaping Scheduler,
+        project: @escaping Project,
+        manageDiagnosticsRenderDemand: @escaping ManageDiagnosticsRenderDemand = { _ in }
+    ) {
         self.scheduler = scheduler
         self.project = project
+        self.manageDiagnosticsRenderDemand = manageDiagnosticsRenderDemand
     }
 
     /// Read-only snapshot for tests and diagnostics; takes the lock briefly.
@@ -81,10 +99,21 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
         path: String,
         setterCall: () -> HoverActivationTokenValue?
     ) -> HoverActivationTokenValue? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let token = setterCall(), token != .zero else { return nil }
-        mailbox.setPending(.init(event: event, token: token, path: path))
+        let token: HoverActivationTokenValue? = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let token = setterCall(), token != .zero else { return nil }
+            mailbox.setPending(.init(event: event, token: token, path: path))
+            return token
+        }()
+        // (C) diagnostics — outside the lock, matching `scheduler`/
+        // `project`'s discipline. Only retains demand on a successful
+        // mint: a rejected setter never creates an activation for a later
+        // render pass to validate, so there is nothing for the render
+        // trigger to wait for.
+        if token != nil {
+            manageDiagnosticsRenderDemand(true)
+        }
         return token
     }
 

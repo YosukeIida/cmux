@@ -125,6 +125,48 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
         )
     }
 
+    /// (C) ExternalHover diagnostics — the real production drain+log
+    /// implementation `enqueueRuntimeTeardown`'s `drainDiagnostics`
+    /// defaults to. `nonisolated` and `static` so it captures nothing
+    /// (safe to run on whatever thread a deferred admission happens on).
+    /// Logged with `surfaceSerial=0`: unlike the setter/render triggers,
+    /// this path runs deep in the teardown coordinator, which has no
+    /// `GhosttyNSView` in scope to read a real `surfaceSerial` from — the
+    /// entries themselves still carry a real `event` (their
+    /// `host_event_id`), so a log reader can still correlate them to a
+    /// prior setter/render-trigger line by `event` alone within a single
+    /// surface's session even without `surfaceSerial` disambiguation
+    /// here.
+    public static nonisolated func defaultDrainExternalHoverDiagnostics(
+        _ surface: ghostty_surface_t
+    ) {
+        guard ExternalHoverDiagnosticsGate.isEnabled else { return }
+        var buffer = [ghostty_external_hover_diag_entry_s](
+            repeating: ghostty_external_hover_diag_entry_s(), count: 64
+        )
+        var droppedCumulative: UInt64 = 0
+        let count: Int = buffer.withUnsafeMutableBufferPointer { buf in
+            Int(ghostty_surface_drain_external_hover_diagnostics(
+                surface, buf.baseAddress, buf.count, &droppedCumulative
+            ))
+        }
+#if DEBUG
+        for index in 0..<count {
+            let raw = buffer[index]
+            let entry = ExternalHoverDiagEntryValue(
+                event: raw.event, source: raw.source, reason: raw.reason,
+                verdict: raw.verdict, flags: raw.flags, seq: raw.seq
+            )
+            logDebugEvent("link.externalHover.diag " + entry.describeLine(surfaceSerial: 0))
+        }
+        if droppedCumulative > 0 {
+            logDebugEvent(
+                "stage=ghosttyDiag event=none aggregate=true droppedDelta=\(droppedCumulative) teardown=true"
+            )
+        }
+#endif
+    }
+
     /// Reads a bounded screen tail away from the main actor and before any
     /// subsequently enqueued native free for the same surface.
     ///
@@ -159,7 +201,9 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
         callbackContext: Unmanaged<GhosttySurfaceCallbackContext>?,
         freeSurface: @escaping @Sendable (ghostty_surface_t) -> Void = { surface in
             ghostty_surface_free(surface)
-        }
+        },
+        drainDiagnostics: @escaping @Sendable (ghostty_surface_t) -> Void =
+            TerminalSurfaceRuntimeTeardownCoordinator.defaultDrainExternalHoverDiagnostics
     ) -> TerminalSurfaceRuntimeTeardownTicket {
         enqueueRuntimeTeardown(
             id: id,
@@ -170,7 +214,8 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
             callbackContext: callbackContext,
             manualIOContext: nil,
             byteTeeLease: nil,
-            freeSurface: freeSurface
+            freeSurface: freeSurface,
+            drainDiagnostics: drainDiagnostics
         )
     }
 
@@ -215,7 +260,9 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
             TerminalSurfaceRuntimeTeardownReservation? = nil,
         freeSurface: @escaping @Sendable (ghostty_surface_t) -> Void = { surface in
             ghostty_surface_free(surface)
-        }
+        },
+        drainDiagnostics: @escaping @Sendable (ghostty_surface_t) -> Void =
+            TerminalSurfaceRuntimeTeardownCoordinator.defaultDrainExternalHoverDiagnostics
     ) -> TerminalSurfaceRuntimeTeardownTicket {
         let completion = TerminalSurfaceRuntimeTeardownCompletion()
         let ticket = TerminalSurfaceRuntimeTeardownTicket(completion: completion)
@@ -229,6 +276,7 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
             manualIOContext: manualIOContext,
             byteTeeLease: byteTeeLease,
             freeSurface: freeSurface,
+            drainDiagnostics: drainDiagnostics,
             completion: completion
         )
         Task {
@@ -291,6 +339,14 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
         isolatedHibernationReservation:
             TerminalSurfaceRuntimeTeardownReservation? = nil
     ) async {
+        // (C) ExternalHover diagnostics — design v4 §3.4's "clear/
+        // teardown" trigger: the final drain, strictly BEFORE this
+        // function's every path eventually calls `freeSurface`, never
+        // after. `admitTeardown` is the ONE place every teardown source
+        // (close/deinit/hibernation) funnels through — see the type doc
+        // above — so this is also the one place the final drain needs to
+        // live for every source to get it.
+        request.drainDiagnostics(request.surface)
         pendingReasonsById[request.id] = request.reason
         switch executionLane {
         case .isolatedHibernation:
