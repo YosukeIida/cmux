@@ -1366,9 +1366,70 @@ import CmuxTerminalCore
         )
 
         // Round3 B1: teardown must clean up both trackers' entries for
-        // this lifetime, regardless of the coordinator's own gate state.
+        // this lifetime (this particular coordinator's own gate is ON
+        // throughout this test — see the dedicated gate-OFF test below
+        // for the "regardless of gate state" half of the requirement).
         #expect(teardownCoordinator.surfaceSerialRegistry.serial(for: lifetimeID) == nil)
         #expect(teardownCoordinator.droppedCountTracker.debugPreviousDroppedCount(for: lifetimeID) == nil)
+    }
+
+    /// Review round3 B1: teardown cleanup must run regardless of the
+    /// COORDINATOR's own diagnostics gate — a lifetime's tracker entries
+    /// (populated here via the ACTOR's gate, which is a separate switch)
+    /// must not survive teardown just because the coordinator's own gate
+    /// happens to be off at that moment. Before the `defer`-based cleanup
+    /// fix, cleanup lived AFTER the gate guard in
+    /// `defaultDrainExternalHoverDiagnostics`, so a gate-OFF teardown —
+    /// the common case, since `swift test` never sets the diagnostics env
+    /// var and most real dogfood sessions run with it off too — never
+    /// reached the cleanup lines at all, leaking every torn-down
+    /// lifetime's registry/tracker entry for the life of the process.
+    @Test func teardownCleansUpBothTrackersEvenWhenTheCoordinatorsOwnGateIsOff() async {
+        let lifetimeID = Self.makeLifetime()
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator(
+            drainExternalHoverRing: { _ in (entries: [], droppedCountCumulative: 0) },
+            diagnosticsEnabled: { false }
+        )
+        let counts = CallCounts()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let mirror = HoverCallbackMirror()
+        let mailboxCoordinator = Self.makeCoordinator()
+
+        // The ACTOR's own gate is ON — a separate switch from the
+        // coordinator's — so submitting a request here really does
+        // populate both trackers with an entry for this lifetime.
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: true, visible: true))
+        let service = makeService(teardownCoordinator: teardownCoordinator, counts: counts)
+        await service.submit(makeRequest(
+            lifetimeID: lifetimeID, mirror: mirror, coordinator: mailboxCoordinator,
+            surface: surface, cell: ExternalHoverGridCell(row: 5, column: 0),
+            requestGeneration: 1, surfaceSerial: 999
+        )).value
+        #expect(teardownCoordinator.surfaceSerialRegistry.serial(for: lifetimeID) == 999)
+        #expect(teardownCoordinator.droppedCountTracker.debugPreviousDroppedCount(for: lifetimeID) != nil)
+
+        // Teardown, with the COORDINATOR's own gate OFF.
+        let ticket = teardownCoordinator.enqueueRuntimeTeardown(
+            id: lifetimeID.surfaceID,
+            workspaceId: UUID(),
+            reason: "test.gateOffCleanup",
+            surface: surface,
+            runtimeSurfaceGeneration: lifetimeID.runtimeSurfaceGeneration,
+            callbackContext: nil,
+            freeSurface: { _ in }
+        )
+        let completed = await ticket.wait(timeout: .seconds(5))
+        #expect(completed, "the teardown ticket must complete")
+
+        #expect(
+            teardownCoordinator.surfaceSerialRegistry.serial(for: lifetimeID) == nil,
+            "gate-OFF teardown must still discard the surfaceSerial registry entry"
+        )
+        #expect(
+            teardownCoordinator.droppedCountTracker.debugPreviousDroppedCount(for: lifetimeID) == nil,
+            "gate-OFF teardown must still discard the dropped-count tracker entry"
+        )
     }
 
     /// Review B3: a STALE withdrawal request (mismatched lifetime/event)

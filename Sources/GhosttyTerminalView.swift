@@ -4053,12 +4053,15 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     // `displayedURL` straight to `setLinkHoverURL`; it makes no
     // displacement decisions of its own.
     private var hoverIndicatorState = TerminalHoverIndicatorState()
-    fileprivate lazy var externalHoverOwnerCoordinator = ExternalHoverOwnerCoordinator(
+    // (C) ExternalHover diagnostics — review round3 B2: built via
+    // `externalHoverDiagnosticsRenderDemandTracker`'s own factory, not a
+    // locally-written `manageDiagnosticsRenderDemand` closure literal —
+    // see `RenderDemandActivationTracker.makeExternalHoverOwnerCoordinator`'s
+    // doc for why a copy-pasted-but-identical closure at this call site
+    // and at the test's call site wouldn't actually pin the wiring down.
+    fileprivate lazy var externalHoverOwnerCoordinator = externalHoverDiagnosticsRenderDemandTracker.makeExternalHoverOwnerCoordinator(
         scheduler: { DispatchQueue.main.async(execute: $0) },
         project: { [weak self] entry in self?.applyExternalHoverProjection(entry) },
-        manageDiagnosticsRenderDemand: { [weak self] active in
-            self?.externalHoverDiagnosticsRenderDemandTracker.setActive(active)
-        },
         logTransition: { [weak self] verdict in
             guard let self else { return }
             #if DEBUG
