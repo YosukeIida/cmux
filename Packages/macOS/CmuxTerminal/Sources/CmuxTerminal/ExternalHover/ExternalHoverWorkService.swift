@@ -313,19 +313,26 @@ public actor ExternalHoverWorkService {
         return verdict.isCurrent
     }
 
-    /// Review round2 B5: called unconditionally (never gated) at the top
-    /// of every public entry point that receives a request — a cheap
-    /// dictionary write, not a diagnostics side effect itself; it's the
-    /// LOOKUP in `defaultDrainExternalHoverDiagnostics` that the gate
-    /// actually guards. Registering here, rather than only where the
-    /// diagnostics gate happens to be on, is what guarantees a lifetime's
-    /// serial is already known by the time its final teardown drain runs.
+    /// Review round3 B1: called ONLY under the caller's own `diagnosticsOn`
+    /// snapshot — this dictionary write + lock is diagnostics-correlation
+    /// work with no other purpose, so design v4 §7 guard 4 ("gate OFF ⇒
+    /// no allocation/ring/demand work") applies to it exactly like the
+    /// metric computation in `resolveFully` does. Before this fix it ran
+    /// unconditionally regardless of the gate; the LOOKUP in
+    /// `defaultDrainExternalHoverDiagnostics` remains what actually makes
+    /// the registered value useful, but the WRITE itself must stay gated
+    /// too. Registering on every request while the gate is on (rather
+    /// than only inside some other diagnostics-only branch) is what
+    /// guarantees a lifetime's serial is already known by the time its
+    /// final teardown drain runs.
     private func rememberSurfaceSerial(_ request: ExternalHoverWorkRequest) {
         surfaceSerialRegistry.register(request.surfaceSerial, for: request.lifetimeID)
     }
 
     private func process(_ request: ExternalHoverWorkRequest) async {
-        rememberSurfaceSerial(request)
+        if diagnosticsEnabled() {
+            rememberSurfaceSerial(request)
+        }
         latestRequestGenerationByLifetime[request.lifetimeID] = max(
             latestRequestGenerationByLifetime[request.lifetimeID] ?? 0,
             request.requestGeneration
@@ -459,18 +466,19 @@ public actor ExternalHoverWorkService {
             return nil
         }
 #if DEBUG
-        // Review B4: computed ONLY when the gate is on, and allocation-
-        // free — `rawEntryCount` (what a bare `omittingEmptySubsequences:
-        // false` newline split would yield) is derived arithmetically from
-        // `newlineCount` (N delimiters ⇒ N+1 pieces) instead of actually
-        // calling `text.split(...)` and materializing that array.
+        // Review B4/round3 B3: computed ONLY when the gate is on, via the
+        // injected `readMetricsCalculator` (never inline) — routing
+        // through the seam rather than duplicating its formula here is
+        // what makes "gate OFF ⇒ zero invocations" an observable,
+        // countable fact for a test, not just a source-shape convention.
         var textBytes = 0
         var newlineCount = 0
         var rawEntryCount = 0
         if diagnosticsOn {
-            textBytes = text.utf8.count
-            newlineCount = text.lazy.filter { $0 == "\n" }.count
-            rawEntryCount = newlineCount + 1
+            let metrics = readMetricsCalculator(text)
+            textBytes = metrics.textBytes
+            newlineCount = metrics.newlineCount
+            rawEntryCount = metrics.rawEntryCount
         }
 #endif
 
@@ -779,7 +787,15 @@ public actor ExternalHoverWorkService {
     /// invalidation trigger (Cmd release, selection, remote, cwd/scroll/
     /// resize, visibility loss, teardown) — `reason` is diagnostic only.
     public func withdrawCurrentCandidate(request: ExternalHoverWorkRequest, reason: String) async {
-        rememberSurfaceSerial(request)
+        // Review round3 B1: ONE snapshot for this whole call, matching
+        // `resolveFully`'s own "one consistent snapshot" discipline —
+        // both the (now-gated) `rememberSurfaceSerial` call and the
+        // later no-token-but-still-drain guard read the SAME value rather
+        // than calling `diagnosticsEnabled()` twice.
+        let diagnosticsOn = diagnosticsEnabled()
+        if diagnosticsOn {
+            rememberSurfaceSerial(request)
+        }
         // A stale request must not clear a newer owner — but (review B3)
         // this is NOT `currentnessVerdict`: the real Cmd-release path
         // publishes `eligible == false` as the very trigger for this
@@ -801,7 +817,7 @@ public actor ExternalHoverWorkService {
         // with no other trigger left to reach it. Only skip the
         // lease/drain entirely when there is truly nothing to do: no token
         // AND diagnostics off (so `drainAndLog` would no-op anyway).
-        guard tokenToClear != nil || diagnosticsEnabled() else { return }
+        guard tokenToClear != nil || diagnosticsOn else { return }
 
         guard let lease = await teardownCoordinator.acquireExternalHoverLease(
             lifetimeID: request.lifetimeID,

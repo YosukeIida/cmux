@@ -28,11 +28,19 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     /// (C) ExternalHover diagnostics — retains (`true`) or releases
     /// (`false`) the surface's `externalHoverDiagnostics` render demand
     /// (design v4 §3.4's "render 後" trigger). Called OUTSIDE the mailbox
-    /// lock, same discipline as `scheduler`/`project`. Production callers
-    /// hop to main inside this closure themselves (it may be invoked from
+    /// lock, same discipline as `scheduler`/`project`. May be invoked from
     /// any isolation — `callSetterAndRecordPending` runs on
-    /// `ExternalHoverWorkService`'s actor, not necessarily the main
-    /// actor); tests pass a synchronous recorder.
+    /// `ExternalHoverWorkService`'s actor, not necessarily the main actor
+    /// — but does NOT hop to main itself: review round2 B1 made the
+    /// production implementation (`RenderDemandActivationTracker.setActive`,
+    /// wired in via that type's `makeExternalHoverOwnerCoordinator`
+    /// factory — review round3 B2) a synchronous, lock-protected retain/
+    /// release instead, since the renderer thread needs to observe the
+    /// retained demand by the time THIS call returns, not on some later
+    /// main-queue turn. The regression test that exercises this specific
+    /// wiring goes through that same factory rather than a hand-rolled
+    /// recorder closure, so production and test share one composition
+    /// path for it.
     public typealias ManageDiagnosticsRenderDemand = (Bool) -> Void
     /// (C) ExternalHover diagnostics — review B1: an injectable seam for
     /// design v4 §7 guard 4's "gate OFF ⇒ no allocation/ring/demand work",

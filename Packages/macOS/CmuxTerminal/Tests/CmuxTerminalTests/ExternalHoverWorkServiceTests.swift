@@ -1366,7 +1366,9 @@ import CmuxTerminalCore
         )
 
         // Round3 B1: teardown must clean up both trackers' entries for
-        // this lifetime, regardless of the coordinator's own gate state.
+        // this lifetime (this particular coordinator's own gate is ON
+        // throughout this test — see the dedicated gate-OFF test below
+        // for the "regardless of gate state" half of the requirement).
         #expect(teardownCoordinator.surfaceSerialRegistry.serial(for: lifetimeID) == nil)
         #expect(teardownCoordinator.droppedCountTracker.debugPreviousDroppedCount(for: lifetimeID) == nil)
     }

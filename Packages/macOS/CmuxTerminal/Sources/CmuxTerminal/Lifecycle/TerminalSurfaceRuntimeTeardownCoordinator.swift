@@ -239,7 +239,34 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
         _ surface: ghostty_surface_t,
         _ lifetimeID: RuntimeSurfaceLifetimeID
     ) {
-        guard ExternalHoverDiagnosticsGate.isEnabled else { return }
+        // Review round3 B1: unconditional cleanup via `defer` at the very
+        // top — this runs on EVERY path through this function, including
+        // the gate-OFF early return below, so neither tracker's entry for
+        // `lifetimeID` can ever outlive this. Before this fix, cleanup
+        // lived after the gate guard, so a gate-OFF teardown (the common
+        // case: `swift test` never sets the env var, and most real
+        // dogfood sessions run with it off too) never reached it at all —
+        // every torn-down lifetime's registry/tracker entry leaked for
+        // the life of the process. Safe to run unconditionally: this call
+        // site (`admitTeardown`, via `enqueueRuntimeTeardown`'s default
+        // `drainDiagnostics`) is provably the LAST possible report for
+        // `lifetimeID` regardless of the gate — `enqueue(_:)` has already
+        // confirmed no hover lease is outstanding for it, its watermark
+        // bump permanently blocks any FUTURE lease acquisition for it,
+        // and `freeSurface` runs immediately after this returns — so this
+        // can never race a still-pending or later report the way doing it
+        // from `ExternalHoverWorkService.closeLifetime` could (see that
+        // method's own doc).
+        defer {
+            droppedCountTracker.closeLifetime(lifetimeID)
+            surfaceSerialRegistry.closeLifetime(lifetimeID)
+        }
+        // Review round3 B4: the injected gate, not the static
+        // `ExternalHoverDiagnosticsGate.isEnabled` directly — matches
+        // `ExternalHoverWorkService`'s own gates, and is what lets a test
+        // observe this function's real formatter/log path without the
+        // real process-wide env var.
+        guard diagnosticsEnabled() else { return }
         let (entries, droppedCumulative) = drainExternalHoverRing(surface)
         let droppedDelta = droppedCountTracker.reportAndComputeDelta(
             lifetimeID: lifetimeID, cumulative: droppedCumulative
@@ -256,18 +283,6 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
             )
         }
 #endif
-        // review non-blocking N2 — this IS provably the last possible
-        // report for `lifetimeID`: `admitTeardown` only reaches this call
-        // once `enqueue(_:)` has confirmed no hover lease is outstanding
-        // for it, the watermark bump in `enqueue(_:)` permanently blocks
-        // any FUTURE lease acquisition for it, and `freeSurface` runs
-        // immediately after this returns — so cleaning up its tracker
-        // entry here can never race a still-pending or later report the
-        // way doing it from `ExternalHoverWorkService.closeLifetime`
-        // could (see that method's own doc). `surfaceSerialRegistry` is
-        // cleaned up in the same spot, for the same reason.
-        droppedCountTracker.closeLifetime(lifetimeID)
-        surfaceSerialRegistry.closeLifetime(lifetimeID)
     }
 
     /// Reads a bounded screen tail away from the main actor and before any
