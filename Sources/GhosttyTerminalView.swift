@@ -4068,6 +4068,19 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         project: { [weak self] entry in self?.applyExternalHoverProjection(entry) },
         manageDiagnosticsRenderDemand: { [weak self] active in
             DispatchQueue.main.async { self?.setExternalHoverDiagnosticsRenderTrackingActive(active) }
+        },
+        logTransition: { [weak self] verdict in
+            guard let self else { return }
+            #if DEBUG
+            if ExternalHoverDiagnosticsGate.isEnabled {
+                cmuxDebugLog(
+                    "stage=transition surfaceSerial=\(self.externalHoverSurfaceSerial) " +
+                    "event=\(verdict.event.map(String.init) ?? "none") active=\(verdict.active) " +
+                    "identityMatched=\(verdict.identityMatched) pendingMatched=\(verdict.pendingMatched) " +
+                    "committed=\(verdict.committed)"
+                )
+            }
+            #endif
         }
     )
     // (C) ExternalHover diagnostics — the "render 後" trigger's demand
@@ -7102,13 +7115,38 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     /// entry while `displayedOwner` is anything else is a no-op — never
     /// touches `.native`.
     private func applyExternalHoverProjection(_ entry: ExternalHoverMailbox.Entry?) {
+        let ownerBefore = hoverIndicatorState.displayedOwner
         if let entry {
             hoverIndicatorState.receiveExternalActive(event: entry.event, token: entry.token, path: entry.path)
         } else if case .external(let event, let token) = hoverIndicatorState.displayedOwner {
             hoverIndicatorState.receiveExternalInactive(event: event, token: token)
         }
         terminalSurface?.hostedView.setLinkHoverURL(hoverIndicatorState.displayedURL)
+        #if DEBUG
+        logHoverProjection(event: entry?.event, ownerBefore: ownerBefore)
+        #endif
     }
+
+    #if DEBUG
+    /// (C) ExternalHover diagnostics — design v4 §5's `projection` stage.
+    /// Design v4 §6.3's implementation constraint: `TerminalHoverIndicatorState`
+    /// itself stays pure (no IO injected into the reducer) — the CALLER
+    /// records before/after here, reading `hoverIndicatorState.displayedOwner`
+    /// captured before the reducer call and again (via `self`) after it.
+    /// No raw token/path/URL values, per design v4 §5's secrecy policy —
+    /// only the owner KIND label, a boolean, and a length.
+    private func logHoverProjection(event: UInt64?, ownerBefore: TerminalHoverIndicatorOwner) {
+        guard ExternalHoverDiagnosticsGate.isEnabled else { return }
+        let ownerAfter = hoverIndicatorState.displayedOwner
+        cmuxDebugLog(
+            "stage=projection surfaceSerial=\(externalHoverSurfaceSerial) " +
+            "event=\(event.map(String.init) ?? "none") ownerBefore=\(ownerBefore.diagnosticKind) " +
+            "ownerAfter=\(ownerAfter.diagnosticKind) deferredPresent=\(hoverIndicatorState.deferredNative != nil) " +
+            "urlLength=\(hoverIndicatorState.displayedURL?.count ?? 0) " +
+            "indicatorVisible=\(hoverIndicatorState.displayedURL != nil)"
+        )
+    }
+    #endif
 
     /// Applies a native `MOUSE_OVER_LINK` result, captured synchronously
     /// (via `captureHoverCallbackSnapshot()`) at the point the callback
@@ -7121,8 +7159,12 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     // `fileprivate`: called from `GhosttyApp.handleAction`'s
     // `GHOSTTY_ACTION_MOUSE_OVER_LINK` case (a different type, same file).
     fileprivate func applyNativeHoverResult(hoverEventID: UInt64, url: String?) {
+        let ownerBefore = hoverIndicatorState.displayedOwner
         hoverIndicatorState.receiveNative(event: hoverEventID, url: url)
         terminalSurface?.hostedView.setLinkHoverURL(hoverIndicatorState.displayedURL)
+        #if DEBUG
+        logHoverProjection(event: hoverEventID, ownerBefore: ownerBefore)
+        #endif
     }
 
     /// One physical row of visible viewport text per array entry, from a

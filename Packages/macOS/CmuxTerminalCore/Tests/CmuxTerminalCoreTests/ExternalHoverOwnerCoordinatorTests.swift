@@ -503,4 +503,109 @@ struct ExternalHoverOwnerCoordinatorTests {
 
         #expect(order.withLock { $0 } == ["setterCall", "demand"], "the demand callback must run after setterCall/the mailbox write, never interleaved with it")
     }
+
+    // (C) ExternalHover diagnostics — design v4 §5's `transition` stage.
+    // `logTransition` reuses the SAME match/mutation checks
+    // `receiveTransition` already makes for its production accept/reject
+    // decision (design v4 §7 guard 1) — these tests pin the exact
+    // `TransitionVerdict` each real-world scenario produces.
+
+    private func makeCoordinatorWithTransitionLog(
+        queue: DeterministicMainQueue,
+        recorder: ProjectionRecorder,
+        verdicts: OSAllocatedUnfairLock<[ExternalHoverOwnerCoordinator.TransitionVerdict]>
+    ) -> ExternalHoverOwnerCoordinator {
+        ExternalHoverOwnerCoordinator(
+            scheduler: { queue.schedule($0) },
+            project: { recorder.record($0) },
+            logTransition: { verdict in verdicts.withLock { $0.append(verdict) } }
+        )
+    }
+
+    @Test("logTransition reports a matching accept as active/identityMatched/pendingMatched/committed, with the pending entry's event")
+    func logTransitionReportsAMatchingAccept() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let verdicts = OSAllocatedUnfairLock(initialState: [ExternalHoverOwnerCoordinator.TransitionVerdict]())
+        let coordinator = makeCoordinatorWithTransitionLog(queue: queue, recorder: recorder, verdicts: verdicts)
+
+        let seed: UInt64 = 5
+        _ = coordinator.callSetterAndRecordPending(event: 42, path: "/tmp/a") { Self.token(seed) }
+        let committed = coordinator.receiveTransition(token: Self.token(seed), active: true)
+
+        #expect(committed)
+        #expect(verdicts.withLock { $0 } == [
+            .init(active: true, identityMatched: true, pendingMatched: true, committed: true, event: 42)
+        ])
+    }
+
+    @Test("logTransition reports a mismatched accept as active but neither matched nor committed, with no event")
+    func logTransitionReportsAMismatchedAccept() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let verdicts = OSAllocatedUnfairLock(initialState: [ExternalHoverOwnerCoordinator.TransitionVerdict]())
+        let coordinator = makeCoordinatorWithTransitionLog(queue: queue, recorder: recorder, verdicts: verdicts)
+
+        _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") { Self.token(1) }
+        let committed = coordinator.receiveTransition(token: Self.token(99), active: true)
+
+        #expect(!committed)
+        #expect(verdicts.withLock { $0 } == [
+            .init(active: true, identityMatched: false, pendingMatched: false, committed: false, event: nil)
+        ])
+    }
+
+    @Test("logTransition reports a matching inactive ack against the accepted owner as identityMatched/committed, with the owner's event")
+    func logTransitionReportsAMatchingInactiveAgainstTheOwner() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let verdicts = OSAllocatedUnfairLock(initialState: [ExternalHoverOwnerCoordinator.TransitionVerdict]())
+        let coordinator = makeCoordinatorWithTransitionLog(queue: queue, recorder: recorder, verdicts: verdicts)
+
+        let seed: UInt64 = 7
+        acceptViaRealFlow(coordinator, seed: seed, event: 11)
+        queue.drainOneRound()
+        verdicts.withLock { $0.removeAll() } // clear the accept's own verdict; this test is about the inactive ack
+
+        let alwaysTrue = coordinator.receiveTransition(token: Self.token(seed), active: false)
+
+        #expect(alwaysTrue)
+        #expect(verdicts.withLock { $0 } == [
+            .init(active: false, identityMatched: true, pendingMatched: false, committed: true, event: 11)
+        ])
+    }
+
+    @Test("logTransition reports an inactive ack that only matches pending (never became owner) as identityMatched but not committed")
+    func logTransitionReportsAnInactiveMatchingOnlyPending() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let verdicts = OSAllocatedUnfairLock(initialState: [ExternalHoverOwnerCoordinator.TransitionVerdict]())
+        let coordinator = makeCoordinatorWithTransitionLog(queue: queue, recorder: recorder, verdicts: verdicts)
+
+        let seed: UInt64 = 3
+        _ = coordinator.callSetterAndRecordPending(event: 21, path: "/tmp/a") { Self.token(seed) }
+        verdicts.withLock { $0.removeAll() }
+
+        let alwaysTrue = coordinator.receiveTransition(token: Self.token(seed), active: false)
+
+        #expect(alwaysTrue)
+        #expect(verdicts.withLock { $0 } == [
+            .init(active: false, identityMatched: true, pendingMatched: true, committed: false, event: 21)
+        ])
+    }
+
+    @Test("logTransition reports a fully stale inactive ack (matches neither pending nor owner) as identityMatched=false, no event")
+    func logTransitionReportsAFullyStaleInactive() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let verdicts = OSAllocatedUnfairLock(initialState: [ExternalHoverOwnerCoordinator.TransitionVerdict]())
+        let coordinator = makeCoordinatorWithTransitionLog(queue: queue, recorder: recorder, verdicts: verdicts)
+
+        let alwaysTrue = coordinator.receiveTransition(token: Self.token(123), active: false)
+
+        #expect(alwaysTrue)
+        #expect(verdicts.withLock { $0 } == [
+            .init(active: false, identityMatched: false, pendingMatched: false, committed: false, event: nil)
+        ])
+    }
 }

@@ -35,12 +35,44 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     /// actor); tests pass a synchronous recorder.
     public typealias ManageDiagnosticsRenderDemand = (Bool) -> Void
 
+    /// (C) ExternalHover diagnostics — design v4 §5's `transition` stage,
+    /// design v4 §7 guard 1: ONE structured outcome, computed from the
+    /// SAME checks `receiveTransition` already makes for its production
+    /// accept/reject decision, reused verbatim for this diagnostic value
+    /// — never a second/duplicated match judgment. `event` is whichever
+    /// entry (pending, or accepted owner) the token actually matched;
+    /// `nil` if it matched neither (a fully stale/foreign token).
+    public struct TransitionVerdict: Sendable, Equatable {
+        public let active: Bool
+        /// Whether `token` identified ANYTHING this coordinator is
+        /// currently tracking (pending OR the accepted owner) — broader
+        /// than `pendingMatched` alone.
+        public let identityMatched: Bool
+        /// Whether `token` specifically matched the CURRENT `pending`
+        /// entry (checked independently in both the active and inactive
+        /// paths, matching the production code's own two separate
+        /// pending-token comparisons).
+        public let pendingMatched: Bool
+        /// Whether this call actually mutated the mailbox's owner state
+        /// (accept: promoted pending to owner; inactive: cleared the
+        /// owner) — `false` for an inactive ack that only matched
+        /// `pending` (or matched nothing at all).
+        public let committed: Bool
+        public let event: UInt64?
+    }
+    /// Called AFTER every mailbox lock this call touches has released —
+    /// same discipline as `scheduler`/`project`/
+    /// `manageDiagnosticsRenderDemand` (design v4 §6.3: "診断のために
+    /// callback/dispatchをlock内へ追加してはならない").
+    public typealias LogTransition = (TransitionVerdict) -> Void
+
     private let lock = NSLock()
     private var mailbox = ExternalHoverMailbox()
 
     private let scheduler: Scheduler
     private let project: Project
     private let manageDiagnosticsRenderDemand: ManageDiagnosticsRenderDemand
+    private let logTransition: LogTransition
 
     /// - Parameters:
     ///   - scheduler: Enqueues a main-thread task. Production callers pass
@@ -54,14 +86,17 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     ///   - manageDiagnosticsRenderDemand: See the typealias doc. Defaults
     ///     to a no-op so existing call sites/tests that don't care about
     ///     (C) diagnostics are unaffected.
+    ///   - logTransition: See the typealias doc. Defaults to a no-op.
     public init(
         scheduler: @escaping Scheduler,
         project: @escaping Project,
-        manageDiagnosticsRenderDemand: @escaping ManageDiagnosticsRenderDemand = { _ in }
+        manageDiagnosticsRenderDemand: @escaping ManageDiagnosticsRenderDemand = { _ in },
+        logTransition: @escaping LogTransition = { _ in }
     ) {
         self.scheduler = scheduler
         self.project = project
         self.manageDiagnosticsRenderDemand = manageDiagnosticsRenderDemand
+        self.logTransition = logTransition
     }
 
     /// Read-only snapshot for tests and diagnostics; takes the lock briefly.
@@ -149,61 +184,95 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     @discardableResult
     public func receiveTransition(token: HoverActivationTokenValue, active: Bool) -> Bool {
         if active {
-            return acceptPendingIfTokenMatches(token)
+            let outcome = acceptPendingIfTokenMatches(token)
+            if let revision = outcome.revision {
+                enqueueProjection(atRevision: revision)
+            }
+            logTransition(TransitionVerdict(
+                active: true,
+                identityMatched: outcome.pendingMatched,
+                pendingMatched: outcome.pendingMatched,
+                committed: outcome.pendingMatched,
+                event: outcome.event
+            ))
+            return outcome.pendingMatched
         }
-        clearPendingIfTokenMatches(token)
-        return inactive(token: token)
+        let pendingOutcome = clearPendingIfTokenMatches(token)
+        let inactiveOutcome = inactive(token: token)
+        logTransition(TransitionVerdict(
+            active: false,
+            identityMatched: pendingOutcome.matched || inactiveOutcome.wasOwner,
+            pendingMatched: pendingOutcome.matched,
+            committed: inactiveOutcome.wasOwner,
+            event: inactiveOutcome.event ?? pendingOutcome.event
+        ))
+        return true
     }
 
-    @discardableResult
-    private func acceptPendingIfTokenMatches(_ token: HoverActivationTokenValue) -> Bool {
-        var revision: UInt64?
-        var matched = false
+    private struct AcceptOutcome {
+        let pendingMatched: Bool
+        let event: UInt64?
+        let revision: UInt64?
+    }
+
+    private func acceptPendingIfTokenMatches(_ token: HoverActivationTokenValue) -> AcceptOutcome {
         lock.lock()
+        defer { lock.unlock() }
         if let pendingEntry = mailbox.pending, pendingEntry.token == token {
             mailbox.acceptActive(pendingEntry)
-            revision = mailbox.ownerRevision
-            matched = true
+            return AcceptOutcome(pendingMatched: true, event: pendingEntry.event, revision: mailbox.ownerRevision)
         }
-        lock.unlock()
-        if let revision {
-            enqueueProjection(atRevision: revision)
-        }
-        return matched
+        return AcceptOutcome(pendingMatched: false, event: nil, revision: nil)
     }
 
-    private func clearPendingIfTokenMatches(_ token: HoverActivationTokenValue) {
+    private struct ClearPendingOutcome {
+        let matched: Bool
+        let event: UInt64?
+    }
+
+    private func clearPendingIfTokenMatches(_ token: HoverActivationTokenValue) -> ClearPendingOutcome {
         lock.lock()
-        if mailbox.pending?.token == token {
-            mailbox.clearPending()
+        defer { lock.unlock() }
+        guard let pendingEntry = mailbox.pending, pendingEntry.token == token else {
+            return ClearPendingOutcome(matched: false, event: nil)
         }
-        lock.unlock()
+        mailbox.clearPending()
+        return ClearPendingOutcome(matched: true, event: pendingEntry.event)
+    }
+
+    private struct InactiveOutcome {
+        let wasOwner: Bool
+        let event: UInt64?
     }
 
     /// Ghostty's ack arrived with `active == false` (or an error/timeout)
     /// for `token`. Idempotent per final-spec: if `token` is not the
     /// current owner (already replaced by a newer accept, or already
-    /// cleared), the postcondition already holds and this returns `true`
+    /// cleared), the postcondition already holds and this returns
+    /// `wasOwner == false` (still an idempotent no-op — the caller's
+    /// production return value stays unconditionally `true` regardless)
     /// without touching whatever newer owner is installed and without
     /// scheduling a projection (nothing observable changed) — this is what
     /// lets a stale core-side inactive retry terminate instead of racing a
     /// newer accept. Only clears and schedules a projection when `token`
     /// really was the current owner.
-    @discardableResult
-    private func inactive(token: HoverActivationTokenValue) -> Bool {
+    private func inactive(token: HoverActivationTokenValue) -> InactiveOutcome {
         var didClear = false
+        var matchedEvent: UInt64?
         let revision: UInt64 = {
             lock.lock()
             defer { lock.unlock() }
-            let wasOwner = mailbox.acceptedOwner?.token == token
+            let ownedEntry = mailbox.acceptedOwner
+            let wasOwner = ownedEntry?.token == token
             _ = mailbox.inactive(token: token)
             didClear = wasOwner
+            matchedEvent = wasOwner ? ownedEntry?.event : nil
             return mailbox.ownerRevision
         }()
         if didClear {
             enqueueProjection(atRevision: revision)
         }
-        return true
+        return InactiveOutcome(wasOwner: didClear, event: matchedEvent)
     }
 
     /// (B) wiring review Blocking 7 — the ONE shared-withdrawal entry
