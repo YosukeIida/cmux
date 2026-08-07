@@ -73,6 +73,15 @@ public actor ExternalHoverWorkService {
     /// let`.
     public typealias DiagnosticsEnabled = @Sendable () -> Bool
 
+    /// (C) diagnostics — review round3 B3: computes `resolveFully`'s
+    /// `stage=read` metrics (`textBytes`/`newlineCount`/`rawEntryCount`).
+    /// Production composition never overrides this (the default IS
+    /// `defaultReadMetrics`, the real computation); tests wrap it with a
+    /// counting double so "gate OFF ⇒ zero invocations, gate ON ⇒ exactly
+    /// one invocation with the real values" becomes an assertion instead
+    /// of a source-shape inspection of `resolveFully` itself.
+    public typealias ReadMetricsCalculator = @Sendable (String) -> ExternalHoverReadMetrics
+
     /// Bounded per-drain capacity — matches the Zig ring's own fixed
     /// capacity (64), so one drain call always empties the ring in a
     /// single round-trip under normal (non-pathological) hover rates.
@@ -85,6 +94,12 @@ public actor ExternalHoverWorkService {
     private let callClear: CallClear
     private let drainDiagnostics: DrainDiagnostics
     private let diagnosticsEnabled: DiagnosticsEnabled
+    /// (C) diagnostics — review round3 B3. NOT YET routed through by
+    /// `resolveFully` (still computes inline) — wiring it in is the fix
+    /// half of this finding; this property's own addition is scaffolding
+    /// only, so the regression test can observe the invocation count
+    /// before the routing change exists.
+    private let readMetricsCalculator: ReadMetricsCalculator
 
     /// (C) diagnostics — review B5: shared with `teardownCoordinator`'s
     /// own final teardown drain (`TerminalSurfaceRuntimeTeardownCoordinator
@@ -139,7 +154,8 @@ public actor ExternalHoverWorkService {
         callSetter: @escaping CallSetter,
         callClear: @escaping CallClear,
         drainDiagnostics: @escaping DrainDiagnostics,
-        diagnosticsEnabled: @escaping DiagnosticsEnabled = { ExternalHoverDiagnosticsGate.isEnabled }
+        diagnosticsEnabled: @escaping DiagnosticsEnabled = { ExternalHoverDiagnosticsGate.isEnabled },
+        readMetricsCalculator: @escaping ReadMetricsCalculator = { ExternalHoverWorkService.defaultReadMetrics($0) }
     ) {
         self.teardownCoordinator = teardownCoordinator
         self.resolver = resolver
@@ -148,6 +164,7 @@ public actor ExternalHoverWorkService {
         self.callClear = callClear
         self.drainDiagnostics = drainDiagnostics
         self.diagnosticsEnabled = diagnosticsEnabled
+        self.readMetricsCalculator = readMetricsCalculator
         // (C) diagnostics — review B5: the SAME instance
         // `teardownCoordinator`'s own final teardown drain reads, never a
         // separate one — this is what makes the shared baseline actually
