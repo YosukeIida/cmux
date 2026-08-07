@@ -500,6 +500,36 @@ public struct TerminalPathResolver: Sendable {
         evaluateWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd).candidate
     }
 
+    /// impl-scope-expansion-8810-test-only
+    /// (final-spec-scope-expansion-8810.md §1/§10) — the geometry-aware
+    /// entry point the multi-row contiguous-span evaluator and mirror-
+    /// slash-seam predicate will use once implemented. **This pass
+    /// deliberately ignores `geometry` and falls back to the existing
+    /// adjacent-row-only behavior** — the contiguous-span evaluator,
+    /// mirror-slash-seam predicate, and `TerminalRowLocalDisposition`
+    /// wiring are gated on issue #8810 bug B's real-machine root-cause
+    /// confirmation (final-spec §12's implementation order) and land in a
+    /// later pass. Until then, `geometry: nil` and any other geometry
+    /// value produce IDENTICAL results through this overload — the
+    /// required tests for the deferred multi-row/mirror-seam behavior are
+    /// therefore expected to fail here (asserting on behavior this
+    /// overload doesn't implement yet), not to pass.
+    ///
+    /// final-spec §10's compatibility contract ("`geometry: nil` →
+    /// legacy") is satisfied trivially in this pass, since geometry is
+    /// ignored outright; it becomes a REAL, tested distinction once the
+    /// evaluator lands.
+    public func resolveWrappedCandidate(
+        seed: TerminalWrappedPathSeed,
+        previousRow: String?,
+        nextRow: String?,
+        cwd: String,
+        geometry: TerminalWrapGeometry?
+    ) -> TerminalWrappedPathResolution? {
+        _ = geometry
+        return resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd)
+    }
+
     /// Runs the same independent-per-direction resolution as
     /// ``resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)`` but
     /// returns *why* each named direction succeeded or failed, instead of
