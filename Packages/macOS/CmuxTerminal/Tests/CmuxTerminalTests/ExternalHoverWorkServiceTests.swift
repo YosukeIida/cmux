@@ -46,6 +46,13 @@ import CmuxTerminalCore
         var setterHostEventIDs: [UInt64] = []
         var drainCalls = 0
         var drainedLifetimeSurfaces: [RuntimeSurfaceLifetimeID] = []
+        // Review round3 B3: how many times the injected
+        // `readMetricsCalculator` actually ran — the observable proxy for
+        // "gate OFF ⇒ zero metric computation", since a plain log-absence
+        // assertion can't distinguish "never computed" from "computed
+        // then discarded before logging".
+        var metricsCalls = 0
+        var lastMetrics: ExternalHoverReadMetrics?
     }
 
     private func makeRequest(
@@ -91,7 +98,13 @@ import CmuxTerminalCore
         // production's default composition does nothing when it's off)
         // constructs `ExternalHoverWorkService` directly instead of
         // through this helper.
-        diagnosticsEnabled: @escaping ExternalHoverWorkService.DiagnosticsEnabled = { true }
+        diagnosticsEnabled: @escaping ExternalHoverWorkService.DiagnosticsEnabled = { true },
+        // Review round3 B3: counts real invocations while still
+        // delegating to the REAL computation (`defaultReadMetrics`) — a
+        // synthetic stand-in would prove nothing about the real formula.
+        readMetricsCalculator: @escaping ExternalHoverWorkService.ReadMetricsCalculator = { text in
+            ExternalHoverWorkService.defaultReadMetrics(text)
+        }
     ) -> ExternalHoverWorkService {
         ExternalHoverWorkService(
             teardownCoordinator: teardownCoordinator,
@@ -115,7 +128,13 @@ import CmuxTerminalCore
                 counts.drainedLifetimeSurfaces.append(lease.lifetimeID)
                 return drainDiagnostics(lease, capacity)
             },
-            diagnosticsEnabled: diagnosticsEnabled
+            diagnosticsEnabled: diagnosticsEnabled,
+            readMetricsCalculator: { text in
+                counts.metricsCalls += 1
+                let metrics = readMetricsCalculator(text)
+                counts.lastMetrics = metrics
+                return metrics
+            }
         )
     }
 
@@ -949,12 +968,22 @@ import CmuxTerminalCore
     /// point (nothing pumps a run loop synchronously in a unit test), so
     /// this test fails exactly the way the review's counterexample
     /// describes if the regression comes back.
-    @Test func productionRenderDemandTrackerIsActiveInsideTheSetterClosureNotAfterItReturns() {
+    /// Review round3 B2: the earlier version of this test built its own
+    /// `manageDiagnosticsRenderDemand: { active in tracker.setActive(active) }`
+    /// closure literal — a one-liner that happens to match production's
+    /// own, but production and test each wrote it independently, so
+    /// nothing stops `GhosttyNSView`'s copy from drifting back to a
+    /// `DispatchQueue.main.async` hop while this test stays green. This
+    /// version goes through `RenderDemandActivationTracker
+    /// .makeExternalHoverOwnerCoordinator` — the SAME factory
+    /// `GhosttyNSView.externalHoverOwnerCoordinator` is built from — so a
+    /// regression in that ONE shared function fails both the app and
+    /// this test identically.
+    @Test func productionCompositionKeepsTheRenderDemandTrackerActiveInsideTheSetterClosureNotAfterItReturns() {
         let tracker = RenderDemandActivationTracker()
-        let coordinator = ExternalHoverOwnerCoordinator(
+        let coordinator = tracker.makeExternalHoverOwnerCoordinator(
             scheduler: { $0() },
             project: { _ in },
-            manageDiagnosticsRenderDemand: { active in tracker.setActive(active) },
             diagnosticsEnabled: { true }
         )
         var isActiveInsideSetterClosure = false
@@ -968,6 +997,65 @@ import CmuxTerminalCore
             "renderer-thread-visible demand must already be active by the time Ghostty's synchronous setter can queueRender(), not on some later async turn"
         )
         #expect(tracker.counter.isActive, "demand stays retained after the setter call returns too")
+    }
+
+    /// Review round3 B1 + B3 (folded into one test per the review's own
+    /// instruction): gate OFF must perform ZERO diagnostics-only work —
+    /// neither registering this request's `surfaceSerial` into
+    /// `surfaceSerialRegistry` (a dictionary write + lock that exists
+    /// purely for diagnostics correlation, design v4 §7 guard 4) NOR
+    /// invoking the read-metrics calculator — and gate ON must invoke the
+    /// calculator EXACTLY once with the REAL computed values (not merely
+    /// "a log line is absent/present", which can't distinguish "never
+    /// computed" from "computed then discarded before logging" — the
+    /// exact regression this review flagged as undetectable by the
+    /// previous test).
+    @Test func gateOffPerformsNoDiagnosticsOnlyWorkGateOnComputesMetricsExactlyOnceWithRealValues() async {
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let mirror = HoverCallbackMirror()
+        let mailboxCoordinator = Self.makeCoordinator()
+        final class GateBox: @unchecked Sendable { var on = false }
+        let gate = GateBox()
+        let service = makeService(
+            teardownCoordinator: teardownCoordinator, counts: counts,
+            diagnosticsEnabled: { gate.on }
+        )
+
+        // Gate OFF.
+        let offLifetime = Self.makeLifetime()
+        let offSurface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { offSurface.deallocate() }
+        mirror.publish(.init(lifetimeID: offLifetime, hoverEventID: 1, eligible: true, visible: true))
+        gate.on = false
+        await service.submit(makeRequest(
+            lifetimeID: offLifetime, mirror: mirror, coordinator: mailboxCoordinator,
+            surface: offSurface, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 1,
+            surfaceSerial: 111
+        )).value
+        #expect(counts.metricsCalls == 0, "gate OFF must never compute read metrics")
+        #expect(
+            teardownCoordinator.surfaceSerialRegistry.serial(for: offLifetime) == nil,
+            "gate OFF must never register this lifetime's surfaceSerial either — it's diagnostics-only work"
+        )
+
+        // Gate ON.
+        let onLifetime = Self.makeLifetime()
+        let onSurface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { onSurface.deallocate() }
+        mirror.publish(.init(lifetimeID: onLifetime, hoverEventID: 1, eligible: true, visible: true))
+        gate.on = true
+        await service.submit(makeRequest(
+            lifetimeID: onLifetime, mirror: mirror, coordinator: mailboxCoordinator,
+            surface: onSurface, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 1,
+            surfaceSerial: 222
+        )).value
+        #expect(counts.metricsCalls == 1, "gate ON must compute read metrics exactly once for one request")
+        #expect(
+            counts.lastMetrics == ExternalHoverWorkService.defaultReadMetrics(Self.physicalRowsText),
+            "the computed metrics must be the REAL values for this fixture's text, not a stand-in"
+        )
+        #expect(teardownCoordinator.surfaceSerialRegistry.serial(for: onLifetime) == 222)
     }
 
     /// Review round2 B2: the earlier version of this test manually
@@ -1173,34 +1261,49 @@ import CmuxTerminalCore
         )
     }
 
-    /// Review round2 B5 — completion condition #4: the REAL numeric
-    /// `surfaceSerial` a normal request carries (and that its own
-    /// `stage=read`/`stage=setter` log lines show, via `DebugEventLog`'s
-    /// real sink) is the EXACT same value
-    /// `TerminalSurfaceRuntimeTeardownCoordinator.defaultDrainExternalHoverDiagnostics`
-    /// would read for the SAME `lifetimeID` — proving the normal-lifecycle
-    /// lines and the final teardown line can join on `(surfaceSerial,
-    /// event)`, per design v4's correlation-key contract. Read straight
-    /// off `teardownCoordinator.surfaceSerialRegistry` (the literal same
-    /// instance `defaultDrainExternalHoverDiagnostics` reads — see that
-    /// property's own doc), not a value that merely happens to match.
-    ///
-    /// Before this fix, the teardown drain had no such registry at all
-    /// and unconditionally formatted `surfaceSerial=0` — this test's
-    /// core assertion (`registrySerial == realSurfaceSerial`, with
-    /// `realSurfaceSerial != 0`) fails against that pre-fix shape.
-    @Test func normalPathAndTeardownDrainAgreeOnTheSameNumericSurfaceSerial() async throws {
-        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
-        let counts = CallCounts()
+    /// Review round3 B4 (supersedes the round2 B5 version, which only
+    /// looked the registry value up directly and never ran
+    /// `defaultDrainExternalHoverDiagnostics`, a teardown request, or the
+    /// entry decode/format/log path at all — so reverting the production
+    /// formatter to `surfaceSerial: 0` would have left it green). This
+    /// version runs the REAL teardown path: `enqueueRuntimeTeardown` with
+    /// its DEFAULT `drainDiagnostics` resolution (never an injected
+    /// closure bypassing `defaultDrainExternalHoverDiagnostics` itself —
+    /// the review explicitly rejects that shortcut), which calls the
+    /// injected `drainExternalHoverRing` seam for a canned entry, decodes
+    /// it through the real `describeLine(surfaceSerial:)` formatter, and
+    /// logs it through the real `DebugEventLog` sink. It then reads BOTH
+    /// the normal path's `stage=read` line and the teardown's
+    /// `stage=ghosttyValidation` line back from that sink and asserts
+    /// their `surfaceSerial` values are IDENTICAL for the SAME event —
+    /// the literal `(surfaceSerial, event)` join design v4 requires.
+    /// Folds in review round3 B1's gate-OFF teardown-cleanup requirement
+    /// too: after teardown, neither tracker may still hold this
+    /// lifetime's entry, regardless of the coordinator's own gate state.
+    @Test func normalPathAndTeardownDrainLogTheSameSurfaceSerialForTheSameEvent() async throws {
+        let sharedEvent: UInt64 = 555
+        let realSurfaceSerial: UInt64 = 424_242
         let lifetimeID = Self.makeLifetime()
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator(
+            drainExternalHoverRing: { _ in
+                (
+                    entries: [
+                        ExternalHoverDiagEntryValue(
+                            event: sharedEvent, source: 1, reason: 0, verdict: 0, flags: 0, seq: 1
+                        )
+                    ],
+                    droppedCountCumulative: 0
+                )
+            },
+            diagnosticsEnabled: { true }
+        )
+        let counts = CallCounts()
         let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
         defer { surface.deallocate() }
         let mirror = HoverCallbackMirror()
         let mailboxCoordinator = Self.makeCoordinator()
-        let realSurfaceSerial: UInt64 = 424_242
-        let requestGeneration: UInt64 = 7
 
-        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: requestGeneration, eligible: true, visible: true))
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: sharedEvent, eligible: true, visible: true))
         let service = makeService(teardownCoordinator: teardownCoordinator, counts: counts)
 
         let sentinelBefore = "cmux-test-start-\(UUID().uuidString)"
@@ -1208,8 +1311,26 @@ import CmuxTerminalCore
         await service.submit(makeRequest(
             lifetimeID: lifetimeID, mirror: mirror, coordinator: mailboxCoordinator,
             surface: surface, cell: ExternalHoverGridCell(row: 5, column: 0),
-            requestGeneration: requestGeneration, surfaceSerial: realSurfaceSerial
+            requestGeneration: sharedEvent, surfaceSerial: realSurfaceSerial
         )).value
+
+        // The REAL teardown path — default `drainDiagnostics` resolution,
+        // so it goes through `defaultDrainExternalHoverDiagnostics`
+        // itself, never an injected bypass. `freeSurface` MUST be
+        // overridden: the default is the real `ghostty_surface_free` on
+        // our fake pointer.
+        let ticket = teardownCoordinator.enqueueRuntimeTeardown(
+            id: lifetimeID.surfaceID,
+            workspaceId: UUID(),
+            reason: "test.teardownJoin",
+            surface: surface,
+            runtimeSurfaceGeneration: lifetimeID.runtimeSurfaceGeneration,
+            callbackContext: nil,
+            freeSurface: { _ in }
+        )
+        let completed = await ticket.wait(timeout: .seconds(5))
+        #expect(completed, "the teardown ticket must complete")
+
         let sentinelAfter = "cmux-test-end-\(UUID().uuidString)"
         logDebugEvent(sentinelAfter)
         let contents = try await Self.waitForLogSentinel(sentinelAfter)
@@ -1219,16 +1340,94 @@ import CmuxTerminalCore
             return
         }
         let window = contents[startRange.upperBound..<endRange.lowerBound]
+        let lines = window.components(separatedBy: "\n")
+
+        guard let normalLine = lines.first(where: {
+            $0.contains("stage=read") && $0.contains("event=\(sharedEvent)") && $0.contains("outcome=accepted")
+        }) else {
+            Issue.record("expected the normal path's own accepted stage=read line for event=\(sharedEvent)")
+            return
+        }
+        guard let teardownLine = lines.first(where: {
+            $0.contains("stage=ghosttyValidation") && $0.contains("event=\(sharedEvent)")
+        }) else {
+            Issue.record(
+                "expected a teardown stage=ghosttyValidation line for event=\(sharedEvent) — if this is missing, the teardown drain never reached the real formatter/log path"
+            )
+            return
+        }
         #expect(
-            window.contains("stage=read surfaceSerial=\(realSurfaceSerial) event=\(requestGeneration)"),
-            "the normal path's own read-stage line must carry the real surfaceSerial"
+            normalLine.contains("surfaceSerial=\(realSurfaceSerial)"),
+            "the normal path's own line must carry the real surfaceSerial"
+        )
+        #expect(
+            teardownLine.contains("surfaceSerial=\(realSurfaceSerial)"),
+            "the teardown line must carry the SAME real surfaceSerial as the normal path — the (surfaceSerial,event) join"
         )
 
-        // The literal same instance/lookup `defaultDrainExternalHoverDiagnostics`
-        // uses for its final drain line.
-        let registrySerial = teardownCoordinator.surfaceSerialRegistry.serial(for: lifetimeID)
-        #expect(registrySerial == realSurfaceSerial)
-        #expect(realSurfaceSerial != 0, "a zero serial would make this assertion pass trivially even pre-fix")
+        // Round3 B1: teardown must clean up both trackers' entries for
+        // this lifetime, regardless of the coordinator's own gate state.
+        #expect(teardownCoordinator.surfaceSerialRegistry.serial(for: lifetimeID) == nil)
+        #expect(teardownCoordinator.droppedCountTracker.debugPreviousDroppedCount(for: lifetimeID) == nil)
+    }
+
+    /// Review round3 B1: teardown cleanup must run regardless of the
+    /// COORDINATOR's own diagnostics gate — a lifetime's tracker entries
+    /// (populated here via the ACTOR's gate, which is a separate switch)
+    /// must not survive teardown just because the coordinator's own gate
+    /// happens to be off at that moment. Before the `defer`-based cleanup
+    /// fix, cleanup lived AFTER the gate guard in
+    /// `defaultDrainExternalHoverDiagnostics`, so a gate-OFF teardown —
+    /// the common case, since `swift test` never sets the diagnostics env
+    /// var and most real dogfood sessions run with it off too — never
+    /// reached the cleanup lines at all, leaking every torn-down
+    /// lifetime's registry/tracker entry for the life of the process.
+    @Test func teardownCleansUpBothTrackersEvenWhenTheCoordinatorsOwnGateIsOff() async {
+        let lifetimeID = Self.makeLifetime()
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator(
+            drainExternalHoverRing: { _ in (entries: [], droppedCountCumulative: 0) },
+            diagnosticsEnabled: { false }
+        )
+        let counts = CallCounts()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let mirror = HoverCallbackMirror()
+        let mailboxCoordinator = Self.makeCoordinator()
+
+        // The ACTOR's own gate is ON — a separate switch from the
+        // coordinator's — so submitting a request here really does
+        // populate both trackers with an entry for this lifetime.
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: true, visible: true))
+        let service = makeService(teardownCoordinator: teardownCoordinator, counts: counts)
+        await service.submit(makeRequest(
+            lifetimeID: lifetimeID, mirror: mirror, coordinator: mailboxCoordinator,
+            surface: surface, cell: ExternalHoverGridCell(row: 5, column: 0),
+            requestGeneration: 1, surfaceSerial: 999
+        )).value
+        #expect(teardownCoordinator.surfaceSerialRegistry.serial(for: lifetimeID) == 999)
+        #expect(teardownCoordinator.droppedCountTracker.debugPreviousDroppedCount(for: lifetimeID) != nil)
+
+        // Teardown, with the COORDINATOR's own gate OFF.
+        let ticket = teardownCoordinator.enqueueRuntimeTeardown(
+            id: lifetimeID.surfaceID,
+            workspaceId: UUID(),
+            reason: "test.gateOffCleanup",
+            surface: surface,
+            runtimeSurfaceGeneration: lifetimeID.runtimeSurfaceGeneration,
+            callbackContext: nil,
+            freeSurface: { _ in }
+        )
+        let completed = await ticket.wait(timeout: .seconds(5))
+        #expect(completed, "the teardown ticket must complete")
+
+        #expect(
+            teardownCoordinator.surfaceSerialRegistry.serial(for: lifetimeID) == nil,
+            "gate-OFF teardown must still discard the surfaceSerial registry entry"
+        )
+        #expect(
+            teardownCoordinator.droppedCountTracker.debugPreviousDroppedCount(for: lifetimeID) == nil,
+            "gate-OFF teardown must still discard the dropped-count tracker entry"
+        )
     }
 
     /// Review B3: a STALE withdrawal request (mismatched lifetime/event)

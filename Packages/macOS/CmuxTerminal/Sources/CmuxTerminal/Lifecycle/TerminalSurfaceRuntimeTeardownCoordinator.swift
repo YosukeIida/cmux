@@ -18,6 +18,28 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
     /// Largest batch that can own independently startable native-free slots.
     public static let maximumIsolatedHibernationTeardownCount = 2
 
+    /// (C) diagnostics — review round3 B4: the raw C drain + POD decode
+    /// `defaultDrainExternalHoverDiagnostics` performs, pulled out into an
+    /// injectable seam so a test can supply canned entries and observe
+    /// them reach the REAL default formatter/log sink, instead of either
+    /// bypassing `defaultDrainExternalHoverDiagnostics` entirely (an
+    /// injected `drainDiagnostics` on `enqueueRuntimeTeardown` itself,
+    /// which the review rejects as not exercising the production path) or
+    /// needing a real live Ghostty surface. Production composition never
+    /// overrides this — the default IS the real
+    /// `ghostty_surface_drain_external_hover_diagnostics` call + decode.
+    public typealias DrainExternalHoverRing = @Sendable (
+        _ surface: ghostty_surface_t
+    ) -> (entries: [ExternalHoverDiagEntryValue], droppedCountCumulative: UInt64)
+
+    /// (C) diagnostics — review round3 B4/B1: matches
+    /// `ExternalHoverWorkService.DiagnosticsEnabled`'s own rationale —
+    /// `defaultDrainExternalHoverDiagnostics` reads the injected gate
+    /// rather than the static `ExternalHoverDiagnosticsGate.isEnabled`
+    /// directly, so a test can flip it independently of the real
+    /// process-wide env var.
+    public typealias DiagnosticsEnabled = @Sendable () -> Bool
+
     private let timeout: Duration = .seconds(5)
 #if DEBUG
     // Readable at internal scope in DEBUG so the debug-only extension in
@@ -72,8 +94,31 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
     /// see `ExternalHoverSurfaceSerialRegistry`'s own doc.
     public nonisolated let surfaceSerialRegistry = ExternalHoverSurfaceSerialRegistry()
 
+    /// (C) diagnostics — review round3 B4. `nonisolated`, matching
+    /// `defaultDrainExternalHoverDiagnostics`'s own isolation — see
+    /// `DrainExternalHoverRing`'s doc. NOT YET routed through the
+    /// diagnostics gate below (that stays the static
+    /// `ExternalHoverDiagnosticsGate.isEnabled` for now) — wiring an
+    /// injected gate in is the fix half of this finding; this property's
+    /// addition, and `defaultDrainExternalHoverDiagnostics`'s use of it
+    /// instead of an inline C call, is scaffolding only.
+    private nonisolated let drainExternalHoverRing: DrainExternalHoverRing
+
+    /// (C) diagnostics — review round3 B4/B1. NOT YET read by
+    /// `defaultDrainExternalHoverDiagnostics` (that guard stays the
+    /// static `ExternalHoverDiagnosticsGate.isEnabled` for now) — see
+    /// `DiagnosticsEnabled`'s own doc. This property's addition is
+    /// scaffolding only; wiring the guard to read it is the fix half of
+    /// this finding.
+    private nonisolated let diagnosticsEnabled: DiagnosticsEnabled
+
     /// Creates the process's teardown coordinator.
-    public init() {
+    public init(
+        drainExternalHoverRing: @escaping DrainExternalHoverRing = TerminalSurfaceRuntimeTeardownCoordinator.defaultDrainExternalHoverRing,
+        diagnosticsEnabled: @escaping DiagnosticsEnabled = { ExternalHoverDiagnosticsGate.isEnabled }
+    ) {
+        self.drainExternalHoverRing = drainExternalHoverRing
+        self.diagnosticsEnabled = diagnosticsEnabled
         isolatedHibernationQueues = (
             0..<Self.maximumIsolatedHibernationTeardownCount
         ).map { executionSlot in
@@ -82,6 +127,33 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
                 qos: .utility
             )
         }
+    }
+
+    /// The REAL drain: calls `ghostty_surface_drain_external_hover_diagnostics`
+    /// and decodes each raw POD entry into `ExternalHoverDiagEntryValue` —
+    /// exactly what `defaultDrainExternalHoverDiagnostics` used to do
+    /// inline. `nonisolated static` so it can serve as a default
+    /// parameter expression.
+    public nonisolated static func defaultDrainExternalHoverRing(
+        _ surface: ghostty_surface_t
+    ) -> (entries: [ExternalHoverDiagEntryValue], droppedCountCumulative: UInt64) {
+        var buffer = [ghostty_external_hover_diag_entry_s](
+            repeating: ghostty_external_hover_diag_entry_s(), count: 64
+        )
+        var droppedCumulative: UInt64 = 0
+        let count: Int = buffer.withUnsafeMutableBufferPointer { buf in
+            Int(ghostty_surface_drain_external_hover_diagnostics(
+                surface, buf.baseAddress, buf.count, &droppedCumulative
+            ))
+        }
+        let entries = (0..<count).map { index -> ExternalHoverDiagEntryValue in
+            let raw = buffer[index]
+            return ExternalHoverDiagEntryValue(
+                event: raw.event, source: raw.source, reason: raw.reason,
+                verdict: raw.verdict, flags: raw.flags, seq: raw.seq
+            )
+        }
+        return (entries: entries, droppedCountCumulative: droppedCumulative)
     }
 
     @MainActor
@@ -168,26 +240,13 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
         _ lifetimeID: RuntimeSurfaceLifetimeID
     ) {
         guard ExternalHoverDiagnosticsGate.isEnabled else { return }
-        var buffer = [ghostty_external_hover_diag_entry_s](
-            repeating: ghostty_external_hover_diag_entry_s(), count: 64
-        )
-        var droppedCumulative: UInt64 = 0
-        let count: Int = buffer.withUnsafeMutableBufferPointer { buf in
-            Int(ghostty_surface_drain_external_hover_diagnostics(
-                surface, buf.baseAddress, buf.count, &droppedCumulative
-            ))
-        }
+        let (entries, droppedCumulative) = drainExternalHoverRing(surface)
         let droppedDelta = droppedCountTracker.reportAndComputeDelta(
             lifetimeID: lifetimeID, cumulative: droppedCumulative
         )
         let surfaceSerial = surfaceSerialRegistry.serial(for: lifetimeID) ?? 0
 #if DEBUG
-        for index in 0..<count {
-            let raw = buffer[index]
-            let entry = ExternalHoverDiagEntryValue(
-                event: raw.event, source: raw.source, reason: raw.reason,
-                verdict: raw.verdict, flags: raw.flags, seq: raw.seq
-            )
+        for entry in entries {
             logDebugEvent("link.externalHover.diag " + entry.describeLine(surfaceSerial: surfaceSerial))
         }
         if droppedDelta > 0 {
