@@ -522,7 +522,7 @@ private final class LifetimeRecordingByteTeeLease: TerminalByteTeeLease, @unchec
             runtimeSurfaceGeneration: 0,
             callbackContext: nil,
             freeSurface: { _ in recorder.record("free") },
-            drainDiagnostics: { _ in recorder.record("drain") }
+            drainDiagnostics: { _, _ in recorder.record("drain") }
         )
 
         #expect(await ticket.wait(timeout: .seconds(1)))
@@ -558,7 +558,7 @@ private final class LifetimeRecordingByteTeeLease: TerminalByteTeeLease, @unchec
             runtimeSurfaceGeneration: lifetimeID.runtimeSurfaceGeneration,
             callbackContext: nil,
             freeSurface: { _ in recorder.record("free") },
-            drainDiagnostics: { _ in recorder.record("drain") }
+            drainDiagnostics: { _, _ in recorder.record("drain") }
         )
 
         // While the lease is outstanding, teardown must be fully parked

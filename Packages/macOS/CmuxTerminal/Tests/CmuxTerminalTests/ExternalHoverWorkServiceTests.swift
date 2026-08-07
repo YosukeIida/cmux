@@ -21,9 +21,16 @@ import CmuxTerminalCore
     }
 
     private static func makeCoordinator(
-        onProject: @escaping (ExternalHoverMailbox.Entry?) -> Void = { _ in }
+        onProject: @escaping (ExternalHoverMailbox.Entry?) -> Void = { _ in },
+        manageDiagnosticsRenderDemand: @escaping (Bool) -> Void = { _ in },
+        diagnosticsEnabled: @escaping @Sendable () -> Bool = { true }
     ) -> ExternalHoverOwnerCoordinator {
-        ExternalHoverOwnerCoordinator(scheduler: { $0() }, project: onProject)
+        ExternalHoverOwnerCoordinator(
+            scheduler: { $0() },
+            project: onProject,
+            manageDiagnosticsRenderDemand: manageDiagnosticsRenderDemand,
+            diagnosticsEnabled: diagnosticsEnabled
+        )
     }
 
     private final class CallCounts: @unchecked Sendable {
@@ -73,7 +80,17 @@ import CmuxTerminalCore
         counts: CallCounts,
         onRead: (@Sendable () -> Void)? = nil,
         setterResult: HoverActivationTokenValue? = HoverActivationTokenValue(bits: (1, 1, 1, 1)),
-        drainDiagnostics: @escaping ExternalHoverWorkService.DrainDiagnostics = { _, _ in (entries: [], droppedCountCumulative: 0) }
+        drainDiagnostics: @escaping ExternalHoverWorkService.DrainDiagnostics = { _, _ in (entries: [], droppedCountCumulative: 0) },
+        // (C) diagnostics — review B1: `true` here (not the real host
+        // gate) is deliberate. Every OTHER test in this suite exercises
+        // the ring/demand pipeline itself and asserts on its behavior, so
+        // it needs the gate forced on regardless of the real
+        // `CMUX_EXTERNAL_HOVER_DIAGNOSTICS` env var (never set for `swift
+        // test`). The one test that wants the REAL gate (proving
+        // production's default composition does nothing when it's off)
+        // constructs `ExternalHoverWorkService` directly instead of
+        // through this helper.
+        diagnosticsEnabled: @escaping ExternalHoverWorkService.DiagnosticsEnabled = { true }
     ) -> ExternalHoverWorkService {
         ExternalHoverWorkService(
             teardownCoordinator: teardownCoordinator,
@@ -96,7 +113,8 @@ import CmuxTerminalCore
                 counts.drainCalls += 1
                 counts.drainedLifetimeSurfaces.append(lease.lifetimeID)
                 return drainDiagnostics(lease, capacity)
-            }
+            },
+            diagnosticsEnabled: diagnosticsEnabled
         )
     }
 
@@ -486,7 +504,10 @@ import CmuxTerminalCore
             }
         )
 
-        let drained = await service.drainForRenderTrigger(lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 7)
+        let drained = await service.drainForRenderTrigger(
+            lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 7,
+            coordinator: Self.makeCoordinator()
+        )
         #expect(drained, "a render-trigger drain that finds entries must report they were recovered")
         #expect(counts.drainCalls == 1)
         #expect(counts.drainedLifetimeSurfaces == [lifetimeID])
@@ -504,7 +525,10 @@ import CmuxTerminalCore
         defer { surface.deallocate() }
         let service = makeService(teardownCoordinator: coordinator, counts: counts)
 
-        let drained = await service.drainForRenderTrigger(lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1)
+        let drained = await service.drainForRenderTrigger(
+            lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1,
+            coordinator: Self.makeCoordinator()
+        )
         #expect(!drained)
     }
 
@@ -618,19 +642,29 @@ import CmuxTerminalCore
             drainDiagnostics: { _, _ in (entries: [], droppedCountCumulative: cumulative.withLock { $0 }) }
         )
 
-        _ = await service.drainForRenderTrigger(lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1)
+        let demandCoordinator = Self.makeCoordinator()
+        _ = await service.drainForRenderTrigger(
+            lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1,
+            coordinator: demandCoordinator
+        )
         #expect(await service.debugPreviousDroppedCount(for: lifetimeID) == 3)
 
         // No NEW drops between drains — the ring's cumulative value is
         // unchanged.
-        _ = await service.drainForRenderTrigger(lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1)
+        _ = await service.drainForRenderTrigger(
+            lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1,
+            coordinator: demandCoordinator
+        )
         #expect(await service.debugPreviousDroppedCount(for: lifetimeID) == 3, "an unchanged cumulative count must not be re-added")
 
         // A genuinely new overflow batch bumps the cumulative value —
         // the tracked previous value must advance to match, not stay
         // pinned at the old one.
         cumulative.withLock { $0 = 9 }
-        _ = await service.drainForRenderTrigger(lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1)
+        _ = await service.drainForRenderTrigger(
+            lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1,
+            coordinator: demandCoordinator
+        )
         #expect(await service.debugPreviousDroppedCount(for: lifetimeID) == 9)
     }
 
@@ -694,5 +728,239 @@ import CmuxTerminalCore
         )
         verdict = await service.currentnessVerdict(freshRequest)
         #expect(verdict == .current)
+    }
+
+    // MARK: - Code-fix review (B1/B2/B3)
+
+    /// Review B1: with the REAL production composition — neither the
+    /// coordinator's nor the service's `diagnosticsEnabled` overridden,
+    /// both defaulting to `ExternalHoverDiagnosticsGate.isEnabled`, which
+    /// is always `false` in a `swift test` process since
+    /// `CMUX_EXTERNAL_HOVER_DIAGNOSTICS` is never set for it — a
+    /// successful setter call must retain ZERO render demand, and a drain
+    /// (whether piggybacked on the setter or triggered by a render frame)
+    /// must make ZERO calls into the injected `drainDiagnostics` closure:
+    /// design v4 §7 guard 4's "gate OFF ⇒ no allocation/ring/demand work",
+    /// via the injectable seam rather than a hardcoded check that would
+    /// defeat testability. The setter call itself must still run — only
+    /// the diagnostics side effects are gated.
+    @Test func gateOffProductionDefaultCompositionArmsNoDemandAndDrainsNothing() async {
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let mirror = HoverCallbackMirror()
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: true, visible: true))
+
+        final class DemandCalls: @unchecked Sendable {
+            var values: [Bool] = []
+        }
+        let demandCalls = DemandCalls()
+        // No `diagnosticsEnabled` override on either type below — the
+        // REAL default composition, matching production wiring exactly.
+        let mailboxCoordinator = ExternalHoverOwnerCoordinator(
+            scheduler: { $0() },
+            project: { _ in },
+            manageDiagnosticsRenderDemand: { active in demandCalls.values.append(active) }
+        )
+        let service = ExternalHoverWorkService(
+            teardownCoordinator: teardownCoordinator,
+            resolver: TerminalPathResolver(fileExists: { $0 == Self.existingPath }),
+            readPhysicalRows: { _, _, _ in
+                counts.reads += 1
+                return Self.physicalRowsText
+            },
+            callSetter: { _, _, _, _, _, hostEventID in
+                counts.setterCalls += 1
+                counts.setterHostEventIDs.append(hostEventID)
+                return HoverActivationTokenValue(bits: (1, 1, 1, 1))
+            },
+            callClear: { _, token in
+                counts.clearCalls += 1
+                counts.clearedTokens.append(token)
+            },
+            drainDiagnostics: { lease, capacity in
+                counts.drainCalls += 1
+                counts.drainedLifetimeSurfaces.append(lease.lifetimeID)
+                return (entries: [], droppedCountCumulative: 0)
+            }
+        )
+
+        await service.submit(makeRequest(
+            lifetimeID: lifetimeID, mirror: mirror, coordinator: mailboxCoordinator,
+            surface: surface, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 1
+        )).value
+
+        #expect(counts.setterCalls == 1, "the setter itself must still run regardless of the diagnostics gate")
+        #expect(demandCalls.values.isEmpty, "gate OFF must never retain/release render demand")
+        #expect(counts.drainCalls == 0, "gate OFF must never call into the drain closure at all")
+
+        _ = await service.drainForRenderTrigger(
+            lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1,
+            coordinator: mailboxCoordinator
+        )
+        #expect(counts.drainCalls == 0, "gate OFF must never drain on the render-trigger path either")
+    }
+
+    /// Review B2: render demand must be armed BEFORE `setterCall` runs —
+    /// not after `callSetterAndRecordPending` returns — since Ghostty's
+    /// real setter triggers `queueRender()` synchronously from inside the
+    /// C call itself. Models that synchronous in-setter render trigger
+    /// directly: the injected `setterCall` closure records its own
+    /// position in the SAME order log the demand closure writes to, so
+    /// this pins the actual ordering rather than merely the end state.
+    @Test func demandIsArmedBeforeSetterCallRunsNotAfterItReturns() {
+        final class Order: @unchecked Sendable {
+            var events: [String] = []
+        }
+        let order = Order()
+        let coordinator = ExternalHoverOwnerCoordinator(
+            scheduler: { $0() },
+            project: { _ in },
+            manageDiagnosticsRenderDemand: { active in order.events.append(active ? "arm" : "release") },
+            diagnosticsEnabled: { true }
+        )
+        let token = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") {
+            order.events.append("queueRenderEquivalent")
+            return HoverActivationTokenValue(bits: (1, 1, 1, 1))
+        }
+        #expect(token != nil)
+        #expect(
+            order.events == ["arm", "queueRenderEquivalent"],
+            "demand must be armed strictly before the setter's own synchronous render trigger can fire"
+        )
+    }
+
+    /// Review B2: two overlapping activations (event 1 then event 2, both
+    /// still pending) must keep render demand retained across both; the
+    /// SECOND setter call must not re-arm (it's already retained), and
+    /// recovering EITHER event's terminal entry alone must not release
+    /// demand while the other event is still unaccounted for — only once
+    /// every event that armed it has its own terminal entry recovered
+    /// does demand actually release. This is the exact liveness bug an
+    /// "any entry drained ⇒ release" policy would fail.
+    @Test func overlappingActivationsOnlyReleaseDemandOnceEveryArmedEventIsTerminal() {
+        final class Order: @unchecked Sendable {
+            var values: [Bool] = []
+        }
+        let order = Order()
+        let coordinator = ExternalHoverOwnerCoordinator(
+            scheduler: { $0() },
+            project: { _ in },
+            manageDiagnosticsRenderDemand: { active in order.values.append(active) },
+            diagnosticsEnabled: { true }
+        )
+        _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") {
+            HoverActivationTokenValue(bits: (1, 1, 1, 1))
+        }
+        _ = coordinator.callSetterAndRecordPending(event: 2, path: "/tmp/b") {
+            HoverActivationTokenValue(bits: (2, 2, 2, 2))
+        }
+        #expect(order.values == [true], "a second overlapping activation must not re-arm an already-armed demand")
+
+        coordinator.noteDiagnosticsTerminalEntry(event: 1)
+        #expect(order.values == [true], "event 1's terminal entry must not release demand while event 2 is still pending")
+
+        coordinator.noteDiagnosticsTerminalEntry(event: 2)
+        #expect(order.values == [true, false], "demand releases only once every armed event has reached its own terminal entry")
+    }
+
+    /// Review B3: the REAL Cmd-release production order — the mirror is
+    /// published with `eligible == false` for the CURRENT event (exactly
+    /// what the Cmd-release handler does immediately before calling
+    /// `clearExternalHoverCandidate`), and withdrawal must still run: no
+    /// additional mouseMoved or currentness-passing event is needed.
+    /// Before the B3 fix, `withdrawCurrentCandidate`'s guard was
+    /// `currentnessVerdict` itself, which rejects `eligible == false` —
+    /// exactly the value this withdrawal's own trigger publishes — so the
+    /// clear+drain silently never ran.
+    @Test func withdrawalSucceedsWhenMirrorPublishesIneligibleForTheCurrentEventExactlyLikeCmdRelease() async {
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let mirror = HoverCallbackMirror()
+        let mailboxCoordinator = Self.makeCoordinator()
+        let mintedToken = HoverActivationTokenValue(bits: (3, 3, 3, 3))
+        let service = makeService(teardownCoordinator: teardownCoordinator, counts: counts, setterResult: mintedToken)
+
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: true, visible: true))
+        let request = makeRequest(
+            lifetimeID: lifetimeID, mirror: mirror, coordinator: mailboxCoordinator,
+            surface: surface, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 1
+        )
+        await service.submit(request).value
+        #expect(mailboxCoordinator.currentMailbox.pending?.token == mintedToken)
+
+        // Cmd release: publish `eligible == false` for the SAME event —
+        // this IS the withdrawal's own trigger, never a rejection reason.
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: false, visible: true))
+        await service.withdrawCurrentCandidate(request: request, reason: "cmdRelease")
+
+        #expect(counts.clearCalls == 1, "an eligible=false current-event withdrawal must still clear")
+        #expect(counts.clearedTokens == [mintedToken])
+    }
+
+    /// Review B5: `ExternalHoverWorkService` reports its dropped-count
+    /// deltas into the SAME `ExternalHoverDroppedCountTracker` instance
+    /// its `teardownCoordinator` dependency exposes — not merely an
+    /// equal-valued copy. This is what makes the teardown coordinator's
+    /// own final drain (which has no access to this actor's internals)
+    /// able to linearize against exactly what this actor already
+    /// reported, instead of double-reporting the ring's full cumulative
+    /// count as a fresh delta.
+    @Test func droppedCountTrackerIsSharedWithTheInjectedTeardownCoordinatorNotACopy() async {
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+
+        let service = makeService(
+            teardownCoordinator: teardownCoordinator, counts: counts,
+            drainDiagnostics: { _, _ in (entries: [], droppedCountCumulative: 12) }
+        )
+
+        _ = await service.drainForRenderTrigger(
+            lifetimeID: lifetimeID, surface: ExternalHoverRenderTriggerSurface(surface), surfaceSerial: 1,
+            coordinator: Self.makeCoordinator()
+        )
+
+        #expect(await service.debugPreviousDroppedCount(for: lifetimeID) == 12)
+        // Read straight off the teardown coordinator's OWN tracker
+        // reference — proving this is the literal same instance the
+        // actor wrote into, not a value that merely happens to match.
+        #expect(
+            teardownCoordinator.droppedCountTracker.debugPreviousDroppedCount(for: lifetimeID) == 12,
+            "the teardown coordinator's own tracker must observe the actor's report directly, since they share one instance"
+        )
+    }
+
+    /// Review B3: a STALE withdrawal request (mismatched lifetime/event)
+    /// must still be rejected even though it's also `eligible == false` —
+    /// authorizing on ineligibility must never relax the lifetime/event
+    /// guard that stops a stale request from clearing a newer owner.
+    @Test func withdrawalAuthorizationStillRejectsAStaleEventEvenWhenIneligible() async {
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let mirror = HoverCallbackMirror()
+        let mailboxCoordinator = Self.makeCoordinator()
+        let service = makeService(teardownCoordinator: teardownCoordinator, counts: counts)
+
+        // Mirror has moved on to event 6, ineligible — a delayed
+        // withdrawal for the stale generation 5 must still be a no-op.
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 6, eligible: false, visible: true))
+        let staleRequest = makeRequest(
+            lifetimeID: lifetimeID, mirror: mirror, coordinator: mailboxCoordinator,
+            surface: surface, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 5
+        )
+        await service.withdrawCurrentCandidate(request: staleRequest, reason: "test.stale")
+
+        #expect(counts.clearCalls == 0)
     }
 }

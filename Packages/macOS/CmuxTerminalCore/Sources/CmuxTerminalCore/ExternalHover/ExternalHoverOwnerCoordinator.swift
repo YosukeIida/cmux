@@ -34,6 +34,14 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     /// `ExternalHoverWorkService`'s actor, not necessarily the main
     /// actor); tests pass a synchronous recorder.
     public typealias ManageDiagnosticsRenderDemand = (Bool) -> Void
+    /// (C) ExternalHover diagnostics — review B1: an injectable seam for
+    /// design v4 §7 guard 4's "gate OFF ⇒ no allocation/ring/demand work",
+    /// rather than hardcoding `ExternalHoverDiagnosticsGate.isEnabled`
+    /// directly at each call site. Production composition never overrides
+    /// this (the default IS the real gate); tests inject a controllable
+    /// closure, since the real gate is a process-wide memoized `static
+    /// let` that a single `swift test` run can never flip both ways.
+    public typealias DiagnosticsEnabled = @Sendable () -> Bool
 
     /// (C) ExternalHover diagnostics — design v4 §5's `transition` stage,
     /// design v4 §7 guard 1: ONE structured outcome, computed from the
@@ -73,6 +81,20 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     private let project: Project
     private let manageDiagnosticsRenderDemand: ManageDiagnosticsRenderDemand
     private let logTransition: LogTransition
+    private let diagnosticsEnabled: DiagnosticsEnabled
+
+    /// (C) diagnostics — review B2: which events still have a render
+    /// demand armed on their behalf, so `manageDiagnosticsRenderDemand`
+    /// is only released once EVERY event that armed it has reached its own
+    /// terminal outcome — never on "any entry was drained", which could
+    /// release a newer overlapping activation's demand using an older
+    /// activation's unrelated ring entry. Guarded by its own lock, never
+    /// the mailbox `lock` — arming must happen BEFORE
+    /// `callSetterAndRecordPending` takes the mailbox lock (so it precedes
+    /// Ghostty's synchronous in-setter `queueRender()`), and release is
+    /// driven by ring-drain results that must never run inside that lock.
+    private let diagnosticsLock = NSLock()
+    private var pendingDiagnosticsRenderEvents: Set<UInt64> = []
 
     /// - Parameters:
     ///   - scheduler: Enqueues a main-thread task. Production callers pass
@@ -87,16 +109,20 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     ///     to a no-op so existing call sites/tests that don't care about
     ///     (C) diagnostics are unaffected.
     ///   - logTransition: See the typealias doc. Defaults to a no-op.
+    ///   - diagnosticsEnabled: See the typealias doc. Defaults to the real
+    ///     host gate.
     public init(
         scheduler: @escaping Scheduler,
         project: @escaping Project,
         manageDiagnosticsRenderDemand: @escaping ManageDiagnosticsRenderDemand = { _ in },
-        logTransition: @escaping LogTransition = { _ in }
+        logTransition: @escaping LogTransition = { _ in },
+        diagnosticsEnabled: @escaping DiagnosticsEnabled = { ExternalHoverDiagnosticsGate.isEnabled }
     ) {
         self.scheduler = scheduler
         self.project = project
         self.manageDiagnosticsRenderDemand = manageDiagnosticsRenderDemand
         self.logTransition = logTransition
+        self.diagnosticsEnabled = diagnosticsEnabled
     }
 
     /// Read-only snapshot for tests and diagnostics; takes the lock briefly.
@@ -134,6 +160,18 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
         path: String,
         setterCall: () -> HoverActivationTokenValue?
     ) -> HoverActivationTokenValue? {
+        // (C) diagnostics — review B2: armed BEFORE `setterCall` runs (and
+        // therefore before Ghostty's own synchronous in-setter
+        // `queueRender()` can fire), not after this method returns. Arming
+        // speculatively for every attempt, successful or not, is what
+        // closes the race — by the time `setterCall` can possibly trigger
+        // a render, the demand is already retained. Outside the mailbox
+        // lock, matching `scheduler`/`project`'s discipline (`setterCall`
+        // itself still runs inside the lock below, unchanged from before).
+        let diagnosticsOn = diagnosticsEnabled()
+        if diagnosticsOn {
+            armDiagnosticsDemand(for: event)
+        }
         let token: HoverActivationTokenValue? = {
             lock.lock()
             defer { lock.unlock() }
@@ -141,15 +179,62 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
             mailbox.setPending(.init(event: event, token: token, path: path))
             return token
         }()
-        // (C) diagnostics — outside the lock, matching `scheduler`/
-        // `project`'s discipline. Only retains demand on a successful
-        // mint: a rejected setter never creates an activation for a later
-        // render pass to validate, so there is nothing for the render
-        // trigger to wait for.
-        if token != nil {
-            manageDiagnosticsRenderDemand(true)
+        if diagnosticsOn, token == nil {
+            // Rejected: this event's terminal outcome is already known
+            // synchronously (design v4's `setter reject` terminal
+            // condition) — no render will ever come for it, so there is
+            // nothing left for the render trigger to wait for.
+            releaseDiagnosticsDemand(for: event)
         }
         return token
+    }
+
+    /// (C) diagnostics — review B2/B3: called once a drained ring entry
+    /// (or an equivalent synchronously-known outcome) has been identified
+    /// as `event`'s terminal entry — a `firstForActivation` render
+    /// verdict, or a post-accept `renderQueueFailed`. Idempotent: releasing
+    /// an event that was never armed (already released, or never armed to
+    /// begin with) is a harmless no-op. Never touches the mailbox lock.
+    public func noteDiagnosticsTerminalEntry(event: UInt64) {
+        releaseDiagnosticsDemand(for: event)
+    }
+
+    private func armDiagnosticsDemand(for event: UInt64) {
+        let shouldRetain: Bool = {
+            diagnosticsLock.lock()
+            defer { diagnosticsLock.unlock() }
+            let wasEmpty = pendingDiagnosticsRenderEvents.isEmpty
+            pendingDiagnosticsRenderEvents.insert(event)
+            return wasEmpty
+        }()
+        if shouldRetain {
+            manageDiagnosticsRenderDemand(true)
+        }
+    }
+
+    private func releaseDiagnosticsDemand(for event: UInt64) {
+        let shouldRelease: Bool = {
+            diagnosticsLock.lock()
+            defer { diagnosticsLock.unlock() }
+            guard pendingDiagnosticsRenderEvents.remove(event) != nil else { return false }
+            return pendingDiagnosticsRenderEvents.isEmpty
+        }()
+        if shouldRelease {
+            manageDiagnosticsRenderDemand(false)
+        }
+    }
+
+    private func releaseAllDiagnosticsDemand() {
+        let shouldRelease: Bool = {
+            diagnosticsLock.lock()
+            defer { diagnosticsLock.unlock() }
+            guard !pendingDiagnosticsRenderEvents.isEmpty else { return false }
+            pendingDiagnosticsRenderEvents.removeAll()
+            return true
+        }()
+        if shouldRelease {
+            manageDiagnosticsRenderDemand(false)
+        }
     }
 
     /// The ONLY entry point Ghostty's `external_link_hover` action callback
@@ -294,14 +379,29 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
     /// was an accepted owner to clear.
     @discardableResult
     public func withdrawUnconditionally() -> ExternalHoverMailbox.Entry? {
+        var removedPending: ExternalHoverMailbox.Entry?
         var removed: ExternalHoverMailbox.Entry?
         let revision: UInt64 = {
             lock.lock()
             defer { lock.unlock() }
-            mailbox.clearPending()
+            removedPending = mailbox.clearPending()
             removed = mailbox.clearOwnerUnconditionally()
             return mailbox.ownerRevision
         }()
+        // (C) diagnostics — review B2: a withdrawn candidate, whether it
+        // was only `pending` (setter accepted, no ack yet) or already the
+        // accepted owner, will never produce a future terminal ring entry
+        // — release whatever demand its own event armed rather than
+        // leaving it retained forever. Outside the mailbox lock, matching
+        // every other diagnostics call this coordinator makes.
+        if diagnosticsEnabled() {
+            if let event = removedPending?.event {
+                releaseDiagnosticsDemand(for: event)
+            }
+            if let event = removed?.event, event != removedPending?.event {
+                releaseDiagnosticsDemand(for: event)
+            }
+        }
         if removed != nil {
             enqueueProjection(atRevision: revision)
         }
@@ -318,6 +418,12 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
             mailbox.teardown()
             return mailbox.ownerRevision
         }()
+        // (C) diagnostics — the surface is going away; no future render
+        // trigger will ever fire for it, so any still-armed demand must be
+        // released now rather than leaking.
+        if diagnosticsEnabled() {
+            releaseAllDiagnosticsDemand()
+        }
         enqueueProjection(atRevision: revision)
     }
 

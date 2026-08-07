@@ -56,6 +56,17 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
     /// hibernation reservation — see `DeferredRuntimeTeardown`.
     private var deferredHoverTeardowns: [RuntimeSurfaceLifetimeID: DeferredRuntimeTeardown] = [:]
 
+    /// (C) diagnostics — review B5: shared with `ExternalHoverWorkService`
+    /// (which reads this same instance off its own `teardownCoordinator`
+    /// dependency at construction — see that type's `init`), so the
+    /// setter/render-trigger/withdrawal drains and this coordinator's own
+    /// final teardown drain linearize against ONE per-lifetime
+    /// dropped-count baseline instead of each keeping (or, before this
+    /// fix, not even keeping) their own. Plain `let`, not actor-isolated
+    /// state — the tracker is its own thread-safe type, readable from the
+    /// `nonisolated` teardown drain path without an `await`.
+    public nonisolated let droppedCountTracker = ExternalHoverDroppedCountTracker()
+
     /// Creates the process's teardown coordinator.
     public init() {
         isolatedHibernationQueues = (
@@ -127,18 +138,27 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
 
     /// (C) ExternalHover diagnostics — the real production drain+log
     /// implementation `enqueueRuntimeTeardown`'s `drainDiagnostics`
-    /// defaults to. `nonisolated` and `static` so it captures nothing
-    /// (safe to run on whatever thread a deferred admission happens on).
-    /// Logged with `surfaceSerial=0`: unlike the setter/render triggers,
-    /// this path runs deep in the teardown coordinator, which has no
-    /// `GhosttyNSView` in scope to read a real `surfaceSerial` from — the
-    /// entries themselves still carry a real `event` (their
-    /// `host_event_id`), so a log reader can still correlate them to a
-    /// prior setter/render-trigger line by `event` alone within a single
-    /// surface's session even without `surfaceSerial` disambiguation
-    /// here.
-    public static nonisolated func defaultDrainExternalHoverDiagnostics(
-        _ surface: ghostty_surface_t
+    /// defaults to. `nonisolated` (an instance method, not `static`, per
+    /// review B5 — it needs `self.droppedCountTracker` to linearize
+    /// against the SAME per-lifetime baseline `ExternalHoverWorkService`
+    /// uses, rather than reporting the ring's raw cumulative count as if
+    /// it were a fresh delta every time). Safe to run on whatever thread
+    /// a deferred admission happens on — the tracker is its own
+    /// thread-safe type, and this makes no other coordinator-state
+    /// access.
+    ///
+    /// Disambiguated by `lifetimeID.surfaceID` rather than the numeric
+    /// `surfaceSerial` the setter/render-trigger lines use: this
+    /// coordinator has no `GhosttyNSView` in scope to read that value
+    /// from (it is an AppKit-layer counter, outside this package). The
+    /// surface's own UUID is a different identifier, but it is still a
+    /// STABLE per-surface disambiguator, which is the actual property
+    /// design v4 introduced `surfaceSerial` for — two surfaces whose
+    /// `event` counters collide at teardown time are still distinguishable
+    /// by it.
+    nonisolated func defaultDrainExternalHoverDiagnostics(
+        _ surface: ghostty_surface_t,
+        _ lifetimeID: RuntimeSurfaceLifetimeID
     ) {
         guard ExternalHoverDiagnosticsGate.isEnabled else { return }
         var buffer = [ghostty_external_hover_diag_entry_s](
@@ -150,21 +170,39 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
                 surface, buf.baseAddress, buf.count, &droppedCumulative
             ))
         }
+        let droppedDelta = droppedCountTracker.reportAndComputeDelta(
+            lifetimeID: lifetimeID, cumulative: droppedCumulative
+        )
 #if DEBUG
+        let surfaceToken = lifetimeID.surfaceID.uuidString
         for index in 0..<count {
             let raw = buffer[index]
             let entry = ExternalHoverDiagEntryValue(
                 event: raw.event, source: raw.source, reason: raw.reason,
                 verdict: raw.verdict, flags: raw.flags, seq: raw.seq
             )
-            logDebugEvent("link.externalHover.diag " + entry.describeLine(surfaceSerial: 0))
-        }
-        if droppedCumulative > 0 {
             logDebugEvent(
-                "stage=ghosttyDiag event=none aggregate=true droppedDelta=\(droppedCumulative) teardown=true"
+                "link.externalHover.diag " + entry.describeLine(surfaceSerial: 0) +
+                " teardownSurfaceToken=\(surfaceToken)"
+            )
+        }
+        if droppedDelta > 0 {
+            logDebugEvent(
+                "link.externalHover stage=ghosttyDiag event=none aggregate=true droppedDelta=\(droppedDelta) " +
+                "teardown=true teardownSurfaceToken=\(surfaceToken)"
             )
         }
 #endif
+        // review non-blocking N2 — this IS provably the last possible
+        // report for `lifetimeID`: `admitTeardown` only reaches this call
+        // once `enqueue(_:)` has confirmed no hover lease is outstanding
+        // for it, the watermark bump in `enqueue(_:)` permanently blocks
+        // any FUTURE lease acquisition for it, and `freeSurface` runs
+        // immediately after this returns — so cleaning up its tracker
+        // entry here can never race a still-pending or later report the
+        // way doing it from `ExternalHoverWorkService.closeLifetime`
+        // could (see that method's own doc).
+        droppedCountTracker.closeLifetime(lifetimeID)
     }
 
     /// Reads a bounded screen tail away from the main actor and before any
@@ -202,8 +240,7 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
         freeSurface: @escaping @Sendable (ghostty_surface_t) -> Void = { surface in
             ghostty_surface_free(surface)
         },
-        drainDiagnostics: @escaping @Sendable (ghostty_surface_t) -> Void =
-            TerminalSurfaceRuntimeTeardownCoordinator.defaultDrainExternalHoverDiagnostics
+        drainDiagnostics: (@Sendable (ghostty_surface_t, RuntimeSurfaceLifetimeID) -> Void)? = nil
     ) -> TerminalSurfaceRuntimeTeardownTicket {
         enqueueRuntimeTeardown(
             id: id,
@@ -261,11 +298,17 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
         freeSurface: @escaping @Sendable (ghostty_surface_t) -> Void = { surface in
             ghostty_surface_free(surface)
         },
-        drainDiagnostics: @escaping @Sendable (ghostty_surface_t) -> Void =
-            TerminalSurfaceRuntimeTeardownCoordinator.defaultDrainExternalHoverDiagnostics
+        drainDiagnostics: (@Sendable (ghostty_surface_t, RuntimeSurfaceLifetimeID) -> Void)? = nil
     ) -> TerminalSurfaceRuntimeTeardownTicket {
         let completion = TerminalSurfaceRuntimeTeardownCompletion()
         let ticket = TerminalSurfaceRuntimeTeardownTicket(completion: completion)
+        // (C) diagnostics — review B5: the default can't be expressed as
+        // a plain default-parameter value (it needs `self.
+        // droppedCountTracker`, and default expressions can't reference
+        // `self`), so it's resolved here instead, once per call.
+        let resolvedDrainDiagnostics = drainDiagnostics ?? { [weak self] surface, lifetimeID in
+            self?.defaultDrainExternalHoverDiagnostics(surface, lifetimeID)
+        }
         let request = TerminalSurfaceRuntimeTeardownRequest(
             id: id,
             workspaceId: workspaceId,
@@ -276,7 +319,7 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
             manualIOContext: manualIOContext,
             byteTeeLease: byteTeeLease,
             freeSurface: freeSurface,
-            drainDiagnostics: drainDiagnostics,
+            drainDiagnostics: resolvedDrainDiagnostics,
             completion: completion
         )
         Task {
@@ -346,7 +389,7 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
         // (close/deinit/hibernation) funnels through — see the type doc
         // above — so this is also the one place the final drain needs to
         // live for every source to get it.
-        request.drainDiagnostics(request.surface)
+        request.drainDiagnostics(request.surface, request.lifetimeID)
         pendingReasonsById[request.id] = request.reason
         switch executionLane {
         case .isolatedHibernation:

@@ -3994,15 +3994,22 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             runtimeSurfaceGeneration: terminalSurface.runtimeSurfaceGeneration
         )
         let serial = externalHoverSurfaceSerial
-        Task { [weak self] in
-            let drained = await GhosttyApp.externalHoverWorkService.drainForRenderTrigger(
+        let coordinator = externalHoverOwnerCoordinator
+        // (C) diagnostics — review B2: release is no longer "any entry
+        // drained ⇒ release" (which could release an overlapping newer
+        // activation's demand using an older activation's unrelated ring
+        // entry). `drainAndLog` itself notifies `coordinator` of each
+        // drained entry's OWN terminal event, and the coordinator only
+        // calls `manageDiagnosticsRenderDemand(false)` once every event
+        // that armed it has been accounted for — this call site no
+        // longer decides release itself.
+        Task {
+            _ = await GhosttyApp.externalHoverWorkService.drainForRenderTrigger(
                 lifetimeID: lifetimeID,
                 surface: ExternalHoverRenderTriggerSurface(surface),
-                surfaceSerial: serial
+                surfaceSerial: serial,
+                coordinator: coordinator
             )
-            if drained {
-                self?.setExternalHoverDiagnosticsRenderTrackingActive(false)
-            }
         }
     }
 
@@ -4074,7 +4081,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             #if DEBUG
             if ExternalHoverDiagnosticsGate.isEnabled {
                 cmuxDebugLog(
-                    "stage=transition surfaceSerial=\(self.externalHoverSurfaceSerial) " +
+                    "link.externalHover stage=transition surfaceSerial=\(self.externalHoverSurfaceSerial) " +
                     "event=\(verdict.event.map(String.init) ?? "none") active=\(verdict.active) " +
                     "identityMatched=\(verdict.identityMatched) pendingMatched=\(verdict.pendingMatched) " +
                     "committed=\(verdict.committed)"
@@ -6992,7 +6999,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             #if DEBUG
             if ExternalHoverDiagnosticsGate.isEnabled {
                 cmuxDebugLog(
-                    "stage=recompute surfaceSerial=\(externalHoverSurfaceSerial) event=\(hoverEventID) " +
+                    "link.externalHover stage=recompute surfaceSerial=\(externalHoverSurfaceSerial) event=\(hoverEventID) " +
                     "outcome=aborted reason=\(reason)"
                 )
             }
@@ -7034,10 +7041,10 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         #if DEBUG
         if ExternalHoverDiagnosticsGate.isEnabled {
             cmuxDebugLog(
-                "stage=recompute surfaceSerial=\(externalHoverSurfaceSerial) event=\(hoverEventID) outcome=accepted"
+                "link.externalHover stage=recompute surfaceSerial=\(externalHoverSurfaceSerial) event=\(hoverEventID) outcome=accepted"
             )
             cmuxDebugLog(
-                "stage=request surfaceSerial=\(externalHoverSurfaceSerial) event=\(hoverEventID) " +
+                "link.externalHover stage=request surfaceSerial=\(externalHoverSurfaceSerial) event=\(hoverEventID) " +
                 "cellRow=\(cell.row) cellColumn=\(cell.column) viewportRows=\(metrics.rows) cwdLength=\(cwd.count)"
             )
         }
@@ -7123,7 +7130,17 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         }
         terminalSurface?.hostedView.setLinkHoverURL(hoverIndicatorState.displayedURL)
         #if DEBUG
-        logHoverProjection(event: entry?.event, ownerBefore: ownerBefore)
+        // (C) diagnostics — review B4: a clear (`entry == nil`) has no
+        // event of its own to report — the event being cleared is
+        // `ownerBefore`'s, captured above BEFORE the reducer call.
+        // Passing `entry?.event` here always logged `event=none` for
+        // every clear, severing the ability to correlate a terminating
+        // `projection` line back to the activation it ends.
+        let clearedExternalEvent: UInt64? = {
+            guard case .external(let event, _) = ownerBefore else { return nil }
+            return event
+        }()
+        logHoverProjection(event: entry?.event ?? clearedExternalEvent, ownerBefore: ownerBefore)
         #endif
     }
 
@@ -7139,7 +7156,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         guard ExternalHoverDiagnosticsGate.isEnabled else { return }
         let ownerAfter = hoverIndicatorState.displayedOwner
         cmuxDebugLog(
-            "stage=projection surfaceSerial=\(externalHoverSurfaceSerial) " +
+            "link.externalHover stage=projection surfaceSerial=\(externalHoverSurfaceSerial) " +
             "event=\(event.map(String.init) ?? "none") ownerBefore=\(ownerBefore.diagnosticKind) " +
             "ownerAfter=\(ownerAfter.diagnosticKind) deferredPresent=\(hoverIndicatorState.deferredNative != nil) " +
             "urlLength=\(hoverIndicatorState.displayedURL?.count ?? 0) " +

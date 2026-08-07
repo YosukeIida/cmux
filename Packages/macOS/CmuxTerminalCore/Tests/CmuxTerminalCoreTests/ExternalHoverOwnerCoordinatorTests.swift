@@ -442,22 +442,109 @@ struct ExternalHoverOwnerCoordinatorTests {
         #expect(queue.count == 0)
     }
 
-    // (C) ExternalHover diagnostics — `manageDiagnosticsRenderDemand`
-    // (design v4 §3.4's "render 後" trigger retention). Called OUTSIDE
-    // the mailbox lock, same discipline as `scheduler`/`project`, and
-    // ONLY on a successful mint — a rejected setter never creates an
-    // activation for a later render pass to validate, so there is
-    // nothing for the render trigger to wait for.
+    // (C) ExternalHover diagnostics — review B2's demand-leak fix: a
+    // withdrawn candidate (pending-only, or already the accepted owner)
+    // will never produce a future terminal ring entry, so
+    // `withdrawUnconditionally` must release whatever demand its own
+    // event armed rather than leaving it retained forever.
 
-    @Test("manageDiagnosticsRenderDemand fires true on a successful mint")
-    func manageDiagnosticsRenderDemandFiresOnSuccessfulMint() {
+    @Test("withdrawUnconditionally releases demand for a PENDING-only candidate that never became owner")
+    func withdrawUnconditionallyReleasesDemandForAPendingOnlyCandidate() {
         let queue = DeterministicMainQueue()
         let recorder = ProjectionRecorder()
         let demandCalls = OSAllocatedUnfairLock(initialState: [Bool]())
         let coordinator = ExternalHoverOwnerCoordinator(
             scheduler: { queue.schedule($0) },
             project: { recorder.record($0) },
-            manageDiagnosticsRenderDemand: { active in demandCalls.withLock { $0.append(active) } }
+            manageDiagnosticsRenderDemand: { active in demandCalls.withLock { $0.append(active) } },
+            diagnosticsEnabled: { true }
+        )
+
+        _ = coordinator.callSetterAndRecordPending(event: 9, path: "/tmp/a") { Self.token(1) }
+        #expect(demandCalls.withLock { $0 } == [true])
+
+        let removed = coordinator.withdrawUnconditionally()
+
+        #expect(removed == nil, "there was no accepted owner, only a pending candidate")
+        #expect(
+            demandCalls.withLock { $0 } == [true, false],
+            "the withdrawn pending candidate's own event must release its demand, even though it never became owner"
+        )
+    }
+
+    @Test("withdrawUnconditionally releases demand for both a distinct pending event and the accepted owner's event")
+    func withdrawUnconditionallyReleasesDemandForBothDistinctEvents() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let demandCalls = OSAllocatedUnfairLock(initialState: [Bool]())
+        let coordinator = ExternalHoverOwnerCoordinator(
+            scheduler: { queue.schedule($0) },
+            project: { recorder.record($0) },
+            manageDiagnosticsRenderDemand: { active in demandCalls.withLock { $0.append(active) } },
+            diagnosticsEnabled: { true }
+        )
+
+        acceptViaRealFlow(coordinator, seed: 1, event: 1, path: "/tmp/accepted")
+        // A DIFFERENT event's setter call is still pending (never
+        // accepted) — its own demand must ALSO release, distinctly from
+        // event 1's.
+        _ = coordinator.callSetterAndRecordPending(event: 2, path: "/tmp/pending") { Self.token(2) }
+        demandCalls.withLock { $0.removeAll() }
+
+        let removed = coordinator.withdrawUnconditionally()
+
+        #expect(removed == Self.entry(1, event: 1, path: "/tmp/accepted"))
+        #expect(
+            demandCalls.withLock { $0 } == [false],
+            "both events' own demand entries are released (the pending one silently, since the owner's event was still outstanding); the single shared render demand only actually calls back once the LAST outstanding event clears, never once per event"
+        )
+    }
+
+    @Test("teardown releases every still-armed demand for the surface, not just the accepted owner's")
+    func teardownReleasesEveryArmedDemand() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let demandCalls = OSAllocatedUnfairLock(initialState: [Bool]())
+        let coordinator = ExternalHoverOwnerCoordinator(
+            scheduler: { queue.schedule($0) },
+            project: { recorder.record($0) },
+            manageDiagnosticsRenderDemand: { active in demandCalls.withLock { $0.append(active) } },
+            diagnosticsEnabled: { true }
+        )
+
+        acceptViaRealFlow(coordinator, seed: 1, event: 1, path: "/tmp/a")
+        _ = coordinator.callSetterAndRecordPending(event: 2, path: "/tmp/b") { Self.token(2) }
+        demandCalls.withLock { $0.removeAll() }
+
+        coordinator.teardown()
+
+        #expect(demandCalls.withLock { $0 } == [false], "teardown releases the whole retained demand exactly once, regardless of how many events armed it")
+    }
+
+    // (C) ExternalHover diagnostics — `manageDiagnosticsRenderDemand`
+    // (design v4 §3.4's "render 後" trigger retention). Review B2: armed
+    // BEFORE `setterCall` runs (never after `callSetterAndRecordPending`
+    // returns) — Ghostty's real setter triggers `queueRender()`
+    // synchronously from inside the C call itself, so arming after the
+    // fact could miss the one guaranteed frame for a static hover. A
+    // rejected setter's terminal outcome is known synchronously, so it
+    // releases immediately rather than staying armed forever. Every case
+    // here overrides `diagnosticsEnabled: { true }` — the real host gate
+    // is always off in a `swift test` process (see
+    // `ExternalHoverDiagnosticsGate`'s own doc); the gate-off case itself
+    // is covered by `ExternalHoverWorkServiceTests`'
+    // `gateOffProductionDefaultCompositionArmsNoDemandAndDrainsNothing`.
+
+    @Test("manageDiagnosticsRenderDemand arms true on every attempt, successful or not")
+    func manageDiagnosticsRenderDemandArmsOnEveryAttempt() {
+        let queue = DeterministicMainQueue()
+        let recorder = ProjectionRecorder()
+        let demandCalls = OSAllocatedUnfairLock(initialState: [Bool]())
+        let coordinator = ExternalHoverOwnerCoordinator(
+            scheduler: { queue.schedule($0) },
+            project: { recorder.record($0) },
+            manageDiagnosticsRenderDemand: { active in demandCalls.withLock { $0.append(active) } },
+            diagnosticsEnabled: { true }
         )
 
         let minted = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") { Self.token(1) }
@@ -466,15 +553,16 @@ struct ExternalHoverOwnerCoordinatorTests {
         #expect(demandCalls.withLock { $0 } == [true])
     }
 
-    @Test("manageDiagnosticsRenderDemand never fires on a rejected setter call")
-    func manageDiagnosticsRenderDemandDoesNotFireOnRejection() {
+    @Test("a rejected setter call arms then immediately releases — it never stays retained")
+    func manageDiagnosticsRenderDemandReleasesImmediatelyOnRejection() {
         let queue = DeterministicMainQueue()
         let recorder = ProjectionRecorder()
         let demandCalls = OSAllocatedUnfairLock(initialState: [Bool]())
         let coordinator = ExternalHoverOwnerCoordinator(
             scheduler: { queue.schedule($0) },
             project: { recorder.record($0) },
-            manageDiagnosticsRenderDemand: { active in demandCalls.withLock { $0.append(active) } }
+            manageDiagnosticsRenderDemand: { active in demandCalls.withLock { $0.append(active) } },
+            diagnosticsEnabled: { true }
         )
 
         let rejectedNil = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") { nil }
@@ -482,18 +570,22 @@ struct ExternalHoverOwnerCoordinatorTests {
 
         #expect(rejectedNil == nil)
         #expect(rejectedZero == nil)
-        #expect(demandCalls.withLock { $0 }.isEmpty, "a rejected setter call must never retain render demand")
+        #expect(
+            demandCalls.withLock { $0 } == [true, false, true, false],
+            "each rejected attempt arms speculatively (before the render could fire) then releases immediately — its terminal outcome is already known synchronously"
+        )
     }
 
-    @Test("manageDiagnosticsRenderDemand runs after the mailbox lock releases, not inside setterCall")
-    func manageDiagnosticsRenderDemandRunsOutsideTheLock() {
+    @Test("manageDiagnosticsRenderDemand arms BEFORE setterCall runs, never after it returns")
+    func manageDiagnosticsRenderDemandArmsBeforeSetterCallRuns() {
         let queue = DeterministicMainQueue()
         let recorder = ProjectionRecorder()
         let order = OSAllocatedUnfairLock(initialState: [String]())
         let coordinator = ExternalHoverOwnerCoordinator(
             scheduler: { queue.schedule($0) },
             project: { recorder.record($0) },
-            manageDiagnosticsRenderDemand: { _ in order.withLock { $0.append("demand") } }
+            manageDiagnosticsRenderDemand: { _ in order.withLock { $0.append("demand") } },
+            diagnosticsEnabled: { true }
         )
 
         _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") {
@@ -501,7 +593,10 @@ struct ExternalHoverOwnerCoordinatorTests {
             return Self.token(1)
         }
 
-        #expect(order.withLock { $0 } == ["setterCall", "demand"], "the demand callback must run after setterCall/the mailbox write, never interleaved with it")
+        #expect(
+            order.withLock { $0 } == ["demand", "setterCall"],
+            "demand must be armed strictly before setterCall runs, so it precedes Ghostty's own synchronous in-setter queueRender()"
+        )
     }
 
     // (C) ExternalHover diagnostics — design v4 §5's `transition` stage.

@@ -65,6 +65,14 @@ public actor ExternalHoverWorkService {
         _ capacity: Int
     ) -> (entries: [ExternalHoverDiagEntryValue], droppedCountCumulative: UInt64)
 
+    /// (C) diagnostics — review B1: an injectable seam for design v4 §7
+    /// guard 4's "gate OFF ⇒ no allocation/ring/demand work", matching
+    /// `ExternalHoverOwnerCoordinator.DiagnosticsEnabled`. Production
+    /// composition never overrides this; tests inject a controllable
+    /// closure, since the real gate is a process-wide memoized `static
+    /// let`.
+    public typealias DiagnosticsEnabled = @Sendable () -> Bool
+
     /// Bounded per-drain capacity — matches the Zig ring's own fixed
     /// capacity (64), so one drain call always empties the ring in a
     /// single round-trip under normal (non-pathological) hover rates.
@@ -76,12 +84,17 @@ public actor ExternalHoverWorkService {
     private let callSetter: CallSetter
     private let callClear: CallClear
     private let drainDiagnostics: DrainDiagnostics
+    private let diagnosticsEnabled: DiagnosticsEnabled
 
-    /// (C) diagnostics — the ring's cumulative `dropped_count` last
-    /// reported for this lifetime, so `droppedDelta` is only reported
-    /// once per actual drop batch, never re-reported on a later drain
-    /// that finds no NEW drops (design v4 §3.3).
-    private var previousDroppedCountByLifetime: [RuntimeSurfaceLifetimeID: UInt64] = [:]
+    /// (C) diagnostics — review B5: shared with `teardownCoordinator`'s
+    /// own final teardown drain (`TerminalSurfaceRuntimeTeardownCoordinator
+    /// .droppedCountTracker` — the SAME instance, read off that
+    /// dependency at `init`, never a private dictionary of this actor's
+    /// own), so `droppedDelta` is linearized against ONE per-lifetime
+    /// baseline across every drain trigger and is only ever reported once
+    /// per actual drop batch, never re-reported on a later drain — by
+    /// EITHER path — that finds no NEW drops (design v4 §3.3).
+    private let droppedCountTracker: ExternalHoverDroppedCountTracker
 
     private var cachesByLifetime: [RuntimeSurfaceLifetimeID: ExternalHoverCandidateCache] = [:]
     /// The highest `requestGeneration` seen for each lifetime, updated
@@ -104,11 +117,13 @@ public actor ExternalHoverWorkService {
     }
 
     /// (C) diagnostics test-only accessor — the ring's cumulative
-    /// `dropped_count` last reported for `lifetimeID`, so a test can
-    /// assert `droppedDelta` is computed against the PREVIOUS drain's
-    /// cumulative value, not re-derived or re-reported from scratch.
+    /// `dropped_count` last reported for `lifetimeID` (by EITHER this
+    /// actor's own drains or the teardown coordinator's final drain,
+    /// since both share `droppedCountTracker`), so a test can assert
+    /// `droppedDelta` is computed against the PREVIOUS report, not
+    /// re-derived or re-reported from scratch.
     func debugPreviousDroppedCount(for lifetimeID: RuntimeSurfaceLifetimeID) -> UInt64? {
-        previousDroppedCountByLifetime[lifetimeID]
+        droppedCountTracker.debugPreviousDroppedCount(for: lifetimeID)
     }
 
     public init(
@@ -117,7 +132,8 @@ public actor ExternalHoverWorkService {
         readPhysicalRows: @escaping ReadPhysicalRows,
         callSetter: @escaping CallSetter,
         callClear: @escaping CallClear,
-        drainDiagnostics: @escaping DrainDiagnostics
+        drainDiagnostics: @escaping DrainDiagnostics,
+        diagnosticsEnabled: @escaping DiagnosticsEnabled = { ExternalHoverDiagnosticsGate.isEnabled }
     ) {
         self.teardownCoordinator = teardownCoordinator
         self.resolver = resolver
@@ -125,6 +141,13 @@ public actor ExternalHoverWorkService {
         self.callSetter = callSetter
         self.callClear = callClear
         self.drainDiagnostics = drainDiagnostics
+        self.diagnosticsEnabled = diagnosticsEnabled
+        // (C) diagnostics — review B5: the SAME instance
+        // `teardownCoordinator`'s own final teardown drain reads, never a
+        // separate one — this is what makes the shared baseline actually
+        // shared rather than each side keeping (or, before this fix, one
+        // side not even keeping) its own.
+        self.droppedCountTracker = teardownCoordinator.droppedCountTracker
     }
 
     /// The ONLY entry point `GhosttyNSView`'s AppKit event path calls
@@ -186,6 +209,59 @@ public actor ExternalHoverWorkService {
         return .current
     }
 
+    /// (C) diagnostics — review B3. `withdrawCurrentCandidate` must NOT
+    /// reuse `currentnessVerdict` (which requires `eligible && visible`)
+    /// as its guard: the real Cmd-release production path publishes
+    /// `eligible == false` to the mirror SPECIFICALLY as the trigger for a
+    /// withdrawal, so a guard that rejects ineligible/invisible snapshots
+    /// would reject the exact withdrawal it was meant to authorize,
+    /// silently dropping the clear + drain. Withdrawal authorization keeps
+    /// the SAME lifetime/event guard (a stale request must never clear a
+    /// newer owner) but treats `eligible == false` / `visible == false` as
+    /// valid CAUSES to withdraw rather than rejection reasons.
+    enum WithdrawalAuthorizationVerdict: Equatable {
+        case authorized
+        case rejected(reason: String)
+
+        var isAuthorized: Bool { self == .authorized }
+    }
+
+    // `internal`, matching `currentnessVerdict`'s own visibility rationale.
+    func withdrawalAuthorizationVerdict(_ request: ExternalHoverWorkRequest) -> WithdrawalAuthorizationVerdict {
+        guard !closedLifetimes.contains(request.lifetimeID) else {
+            return .rejected(reason: "closedLifetime")
+        }
+        let snapshot = request.mirror.captureHoverCallbackSnapshot()
+        guard snapshot.lifetimeID == request.lifetimeID else {
+            return .rejected(reason: "lifetimeMismatch")
+        }
+        guard snapshot.hoverEventID == request.requestGeneration else {
+            return .rejected(reason: "eventMismatch")
+        }
+        return .authorized
+    }
+
+    private func isAuthorizedForWithdrawal(_ request: ExternalHoverWorkRequest) -> Bool {
+        let verdict = withdrawalAuthorizationVerdict(request)
+#if DEBUG
+        if ExternalHoverDiagnosticsGate.isEnabled {
+            switch verdict {
+            case .authorized:
+                logDebugEvent(
+                    "link.externalHover stage=currentness surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
+                    "checkpoint=withdrawal outcome=current"
+                )
+            case .rejected(let reason):
+                logDebugEvent(
+                    "link.externalHover stage=currentness surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
+                    "checkpoint=withdrawal outcome=dropped reason=\(reason)"
+                )
+            }
+        }
+#endif
+        return verdict.isAuthorized
+    }
+
     private func isCurrent(_ request: ExternalHoverWorkRequest, checkpoint: String) -> Bool {
         let verdict = currentnessVerdict(request)
 #if DEBUG
@@ -193,12 +269,12 @@ public actor ExternalHoverWorkService {
             switch verdict {
             case .current:
                 logDebugEvent(
-                    "stage=currentness surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
+                    "link.externalHover stage=currentness surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
                     "checkpoint=\(checkpoint) outcome=current"
                 )
             case .dropped(let reason):
                 logDebugEvent(
-                    "stage=currentness surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
+                    "link.externalHover stage=currentness surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
                     "checkpoint=\(checkpoint) outcome=dropped reason=\(reason)"
                 )
             }
@@ -246,19 +322,42 @@ public actor ExternalHoverWorkService {
     /// unreadable text, or the read lease was refused).
     private func resolveFully(_ request: ExternalHoverWorkRequest) async -> ExternalHoverCandidateCache? {
 #if DEBUG
-        func logRead(outcome: String, reason: String? = nil, rowCount: UInt32 = 0, textBytes: Int = 0) {
+        // Review B4: `topRow`/`rowCount` (the read window's own geometry,
+        // not folded into a differently-named field), plus `newlineCount`/
+        // `rawEntryCount`/`splitResultCount` — independent, purely
+        // string-derived facts about `text` that explain a `splitFailed`/
+        // `clickedIndexOutOfBounds` outcome without re-running
+        // `splitPhysicalViewportRows`'s own judgment (guard 1): `newlineCount`
+        // is the raw `\n` count, `rawEntryCount` is what a bare newline
+        // split yields BEFORE that function's own trailing-empty trim/pad,
+        // and `splitResultCount` is its actual output count.
+        func logRead(
+            outcome: String, reason: String? = nil, topRow: UInt32 = 0, rowCount: UInt32 = 0,
+            textBytes: Int = 0, newlineCount: Int = 0, rawEntryCount: Int = 0, splitResultCount: Int = 0
+        ) {
             guard ExternalHoverDiagnosticsGate.isEnabled else { return }
             logDebugEvent(
-                "stage=read surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
-                "expectedRows=\(rowCount) textBytes=\(textBytes) outcome=\(outcome)" +
+                "link.externalHover stage=read surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
+                "topRow=\(topRow) rowCount=\(rowCount) textBytes=\(textBytes) newlineCount=\(newlineCount) " +
+                "rawEntryCount=\(rawEntryCount) splitResultCount=\(splitResultCount) outcome=\(outcome)" +
                 (reason.map { " reason=\($0)" } ?? "")
             )
         }
-        func logResolve(outcome: String, reason: String? = nil, spanCount: Int = 0) {
+        // `candidateLength`: the resolved candidate's path LENGTH only
+        // (never the path itself, per design v4 §5's secrecy policy).
+        // `directionsTried`: `seed.directions.count` — 1 for an
+        // unambiguous seed, 2 for a bare-relative seed that tries both
+        // `.previous` and `.next` — read straight off the seed the
+        // resolver itself already built, never re-derived.
+        func logResolve(
+            outcome: String, reason: String? = nil, spanCount: Int = 0,
+            candidateLength: Int = 0, directionsTried: Int = 0
+        ) {
             guard ExternalHoverDiagnosticsGate.isEnabled else { return }
             logDebugEvent(
-                "stage=resolve surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
-                "spanCount=\(spanCount) outcome=\(outcome)" + (reason.map { " reason=\($0)" } ?? "")
+                "link.externalHover stage=resolve surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
+                "spanCount=\(spanCount) candidateLength=\(candidateLength) directionsTried=\(directionsTried) " +
+                "outcome=\(outcome)" + (reason.map { " reason=\($0)" } ?? "")
             )
         }
 #endif
@@ -267,7 +366,7 @@ public actor ExternalHoverWorkService {
         let rowCount = min(3, request.viewportRowCount - topRow)
         guard rowCount > 0 else {
 #if DEBUG
-            logRead(outcome: "rejected", reason: "noRowsInViewport")
+            logRead(outcome: "rejected", reason: "noRowsInViewport", topRow: topRow, rowCount: rowCount)
 #endif
             return nil
         }
@@ -280,7 +379,7 @@ public actor ExternalHoverWorkService {
             surface: request.surface
         ) else {
 #if DEBUG
-            logRead(outcome: "rejected", reason: "leaseRefused", rowCount: rowCount)
+            logRead(outcome: "rejected", reason: "leaseRefused", topRow: topRow, rowCount: rowCount)
 #endif
             return nil
         }
@@ -288,27 +387,41 @@ public actor ExternalHoverWorkService {
         await teardownCoordinator.releaseExternalHoverLease(readLease)
         guard let text else {
 #if DEBUG
-            logRead(outcome: "rejected", reason: "readFailed", rowCount: rowCount)
+            logRead(outcome: "rejected", reason: "readFailed", topRow: topRow, rowCount: rowCount)
 #endif
             return nil
         }
+#if DEBUG
+        let newlineCount = text.lazy.filter { $0 == "\n" }.count
+        let rawEntryCount = text.split(separator: "\n", omittingEmptySubsequences: false).count
+#endif
 
         guard let lines = text.splitPhysicalViewportRows(expectedRows: Int(rowCount)) else {
 #if DEBUG
-            logRead(outcome: "rejected", reason: "splitFailed", rowCount: rowCount, textBytes: text.utf8.count)
+            logRead(
+                outcome: "rejected", reason: "splitFailed", topRow: topRow, rowCount: rowCount,
+                textBytes: text.utf8.count, newlineCount: newlineCount, rawEntryCount: rawEntryCount
+            )
 #endif
             return nil
         }
         let clickedIndex = Int(clickedRow - topRow)
         guard lines.indices.contains(clickedIndex) else {
 #if DEBUG
-            logRead(outcome: "rejected", reason: "clickedIndexOutOfBounds", rowCount: rowCount, textBytes: text.utf8.count)
+            logRead(
+                outcome: "rejected", reason: "clickedIndexOutOfBounds", topRow: topRow, rowCount: rowCount,
+                textBytes: text.utf8.count, newlineCount: newlineCount, rawEntryCount: rawEntryCount,
+                splitResultCount: lines.count
+            )
 #endif
             return nil
         }
         let clickedLine = lines[clickedIndex]
 #if DEBUG
-        logRead(outcome: "accepted", rowCount: rowCount, textBytes: text.utf8.count)
+        logRead(
+            outcome: "accepted", topRow: topRow, rowCount: rowCount, textBytes: text.utf8.count,
+            newlineCount: newlineCount, rawEntryCount: rawEntryCount, splitResultCount: lines.count
+        )
 #endif
 
         guard let seed = resolver.wrappedPathSeed(in: clickedLine, column: request.cell.column, cwd: request.cwd) else {
@@ -323,7 +436,7 @@ public actor ExternalHoverWorkService {
             seed: seed, previousRow: previousLine, nextRow: nextLine, cwd: request.cwd
         ) else {
 #if DEBUG
-            logResolve(outcome: "rejected", reason: "noCandidate")
+            logResolve(outcome: "rejected", reason: "noCandidate", directionsTried: seed.directions.count)
 #endif
             return nil
         }
@@ -340,12 +453,18 @@ public actor ExternalHoverWorkService {
         }
         guard ranges.count == resolved.cellSpans.count else {
 #if DEBUG
-            logResolve(outcome: "rejected", reason: "rangeConversionFailed", spanCount: resolved.cellSpans.count)
+            logResolve(
+                outcome: "rejected", reason: "rangeConversionFailed", spanCount: resolved.cellSpans.count,
+                candidateLength: resolved.path.count, directionsTried: seed.directions.count
+            )
 #endif
             return nil
         }
 #if DEBUG
-        logResolve(outcome: "accepted", spanCount: ranges.count)
+        logResolve(
+            outcome: "accepted", spanCount: ranges.count, candidateLength: resolved.path.count,
+            directionsTried: seed.directions.count
+        )
 #endif
 
         return ExternalHoverCandidateCache(
@@ -372,10 +491,42 @@ public actor ExternalHoverWorkService {
         // Checkpoint 3 (immediately before the setter call/cache commit).
         guard isCurrent(request, checkpoint: "beforeSetter") else { return }
 
+#if DEBUG
+        // Review B4: `rangesInScope`/`clickedCellContained` are cheap
+        // geometric facts about `cache`'s ALREADY-resolved ranges,
+        // computed here purely for human-readable diagnostics — never a
+        // second accept/reject judgment (guard 1): the actual accept/
+        // reject decision is `minted != nil`, made by the real setter
+        // call/lease below, not by these booleans.
+        func logSetter(outcome: String, reason: String? = nil) {
+            guard ExternalHoverDiagnosticsGate.isEnabled else { return }
+            let rangesInScope = cache.ranges.allSatisfy { range in
+                UInt32(range.row) >= cache.topRow && UInt32(range.row) < cache.topRow + cache.rowCount
+            }
+            let clickedCellContained = cache.ranges.contains { range in
+                UInt32(range.row) == request.cell.row &&
+                request.cell.column >= Int(range.startColumn) && request.cell.column < Int(range.endColumn)
+            }
+            logDebugEvent(
+                "link.externalHover stage=setter surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
+                "rangeCount=\(cache.ranges.count) textBytes=\(cache.physicalRowsText.utf8.count) " +
+                "scopeTopRow=\(cache.topRow) scopeRowCount=\(cache.rowCount) " +
+                "rangesInScope=\(rangesInScope) clickedCellContained=\(clickedCellContained) " +
+                "outcome=\(outcome)" + (reason.map { " reason=\($0)" } ?? "")
+            )
+        }
+#endif
+
         guard let setterLease = await teardownCoordinator.acquireExternalHoverLease(
             lifetimeID: request.lifetimeID,
             surface: request.surface
         ) else {
+            // Review B4: this early return used to be silent — the ONLY
+            // rejection path with no log line at all, breaking the dogfood
+            // grep contract's promise to show every setter outcome.
+#if DEBUG
+            logSetter(outcome: "rejected", reason: "leaseRefused")
+#endif
             cachesByLifetime.removeValue(forKey: request.lifetimeID)
             return
         }
@@ -389,21 +540,17 @@ public actor ExternalHoverWorkService {
             )
         }
 #if DEBUG
-        if ExternalHoverDiagnosticsGate.isEnabled {
-            logDebugEvent(
-                "stage=setter surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
-                "rangeCount=\(cache.ranges.count) textBytes=\(cache.physicalRowsText.utf8.count) " +
-                "scopeTopRow=\(cache.topRow) scopeRowCount=\(cache.rowCount) " +
-                "outcome=\(minted != nil ? "accepted" : "rejected")"
-            )
-        }
+        logSetter(outcome: minted != nil ? "accepted" : "rejected")
 #endif
         // (C) diagnostics — "setter 直後" trigger (design v4 §3.4):
         // drains synchronously while `setterLease` is still held, so a
         // rejected setter's ring entry (or a `renderQueueFailed` entry
         // right after an accepted one) reaches the host log without
         // depending on any later render frame.
-        drainAndLog(setterLease, lifetimeID: request.lifetimeID, surfaceSerial: request.surfaceSerial)
+        drainAndLog(
+            setterLease, lifetimeID: request.lifetimeID, surfaceSerial: request.surfaceSerial,
+            coordinator: request.coordinator
+        )
         await teardownCoordinator.releaseExternalHoverLease(setterLease)
 
         guard let minted else {
@@ -421,41 +568,64 @@ public actor ExternalHoverWorkService {
         cachesByLifetime[request.lifetimeID] = committed
     }
 
+    /// (C) diagnostics — review B2: whether `entry` is the terminal
+    /// diagnostic entry for its `event` — either the first render-pass
+    /// validation verdict for that activation (design v4's "first render
+    /// invalid/valid" liveness requirement), or a post-accept
+    /// `renderQueueFailed` setter-side failure. Used to release exactly
+    /// this event's render demand, never "any entry drained".
+    private func isTerminalDiagnosticsEntry(_ entry: ExternalHoverDiagEntryValue) -> Bool {
+        if ExternalHoverDiagSourceValue(rawValue: entry.source) == .render, entry.firstForActivation {
+            return true
+        }
+        if ExternalHoverDiagSourceValue(rawValue: entry.source) == .setter,
+           ExternalHoverDiagReasonValue(rawValue: entry.reason) == .renderQueueFailed {
+            return true
+        }
+        return false
+    }
+
     /// (C) ExternalHover diagnostics — destructively drains up to
     /// `Self.diagnosticsDrainCapacity` entries via the injected
-    /// `drainDiagnostics` closure and logs each one (DEBUG-only). No
-    /// separate host-side gate check here: the real
-    /// `ghostty_surface_drain_external_hover_diagnostics` call already
-    /// respects Ghostty's OWN gate (returns 0 entries/0 dropped
-    /// immediately, without touching the ring, when it's off — design v4
-    /// §7 guard 4), so calling through unconditionally costs nothing of
-    /// substance when diagnostics are disabled, and keeps this method
-    /// testable with an injected fake regardless of the host gate's
-    /// state (which a test process can't force on, since it's a
-    /// memoized `static let` — see `ExternalHoverDiagnosticsGate`'s
-    /// doc). Returns whether ANY entries were drained, so a
-    /// render-triggered caller can decide whether to release its render
-    /// demand.
+    /// `drainDiagnostics` closure, logs each one (DEBUG-only), and
+    /// notifies `coordinator` of every terminal entry so it can release
+    /// exactly the render demand THAT event armed (review B2). Gated by
+    /// `diagnosticsEnabled` (review B1) — when off, does nothing at all:
+    /// no ring drain, no array allocation, no terminal-entry notify, no
+    /// dropped-count bookkeeping. Returns whether ANY entries were
+    /// drained, kept for tests; production callers no longer use this to
+    /// decide render-demand release (the coordinator does, per-event).
     @discardableResult
     private func drainAndLog(
         _ lease: ExternalHoverSurfaceLease,
         lifetimeID: RuntimeSurfaceLifetimeID,
-        surfaceSerial: UInt64
+        surfaceSerial: UInt64,
+        coordinator: ExternalHoverOwnerCoordinator
     ) -> Bool {
+        guard diagnosticsEnabled() else { return false }
         let (entries, droppedCumulative) = drainDiagnostics(lease, Self.diagnosticsDrainCapacity)
+        for entry in entries where isTerminalDiagnosticsEntry(entry) {
+            coordinator.noteDiagnosticsTerminalEntry(event: entry.event)
+        }
+        // (C) diagnostics — review B5: linearized against the SAME
+        // baseline the teardown coordinator's final drain also reports
+        // into, so neither path can ever re-report a delta the other
+        // already reported. Computed even outside `#if DEBUG`, since the
+        // tracker's own state must stay consistent regardless of whether
+        // this build actually logs the resulting line.
+        let droppedDelta = droppedCountTracker.reportAndComputeDelta(
+            lifetimeID: lifetimeID, cumulative: droppedCumulative
+        )
 #if DEBUG
         for entry in entries {
             logDebugEvent("link.externalHover.diag " + entry.describeLine(surfaceSerial: surfaceSerial))
         }
-        let previousDropped = previousDroppedCountByLifetime[lifetimeID] ?? 0
-        let droppedDelta = droppedCumulative &- previousDropped
         if droppedDelta > 0 {
             logDebugEvent(
-                "stage=ghosttyDiag event=none aggregate=true droppedDelta=\(droppedDelta) surfaceSerial=\(surfaceSerial)"
+                "link.externalHover stage=ghosttyDiag event=none aggregate=true droppedDelta=\(droppedDelta) surfaceSerial=\(surfaceSerial)"
             )
         }
 #endif
-        previousDroppedCountByLifetime[lifetimeID] = droppedCumulative
         return !entries.isEmpty
     }
 
@@ -472,13 +642,16 @@ public actor ExternalHoverWorkService {
     public func drainForRenderTrigger(
         lifetimeID: RuntimeSurfaceLifetimeID,
         surface: ExternalHoverRenderTriggerSurface,
-        surfaceSerial: UInt64
+        surfaceSerial: UInt64,
+        coordinator: ExternalHoverOwnerCoordinator
     ) async -> Bool {
         guard let lease = await teardownCoordinator.acquireExternalHoverLease(
             lifetimeID: lifetimeID,
             surface: surface.surface
         ) else { return false }
-        let drained = drainAndLog(lease, lifetimeID: lifetimeID, surfaceSerial: surfaceSerial)
+        let drained = drainAndLog(
+            lease, lifetimeID: lifetimeID, surfaceSerial: surfaceSerial, coordinator: coordinator
+        )
         await teardownCoordinator.releaseExternalHoverLease(lease)
         return drained
     }
@@ -497,8 +670,12 @@ public actor ExternalHoverWorkService {
     /// invalidation trigger (Cmd release, selection, remote, cwd/scroll/
     /// resize, visibility loss, teardown) — `reason` is diagnostic only.
     public func withdrawCurrentCandidate(request: ExternalHoverWorkRequest, reason: String) async {
-        // A stale request must not clear a newer owner.
-        guard isCurrent(request, checkpoint: "withdrawal") else { return }
+        // A stale request must not clear a newer owner — but (review B3)
+        // this is NOT `currentnessVerdict`: the real Cmd-release path
+        // publishes `eligible == false` as the very trigger for this
+        // withdrawal, so the guard here must authorize on ineligible/
+        // invisible snapshots rather than reject them.
+        guard isAuthorizedForWithdrawal(request) else { return }
 
         let removedToken = cachesByLifetime.removeValue(forKey: request.lifetimeID)?.activationToken
         let removedOwner = request.coordinator.withdrawUnconditionally()
@@ -516,7 +693,10 @@ public actor ExternalHoverWorkService {
         // release calls (via `clearExternalHoverCandidate`) — piggybacks
         // on the lease this clear call already acquired rather than
         // introducing a fourth trigger.
-        drainAndLog(lease, lifetimeID: request.lifetimeID, surfaceSerial: request.surfaceSerial)
+        drainAndLog(
+            lease, lifetimeID: request.lifetimeID, surfaceSerial: request.surfaceSerial,
+            coordinator: request.coordinator
+        )
         await teardownCoordinator.releaseExternalHoverLease(lease)
     }
 
@@ -562,5 +742,18 @@ public actor ExternalHoverWorkService {
         closedLifetimes.insert(lifetimeID)
         cachesByLifetime.removeValue(forKey: lifetimeID)
         latestRequestGenerationByLifetime.removeValue(forKey: lifetimeID)
+        // review non-blocking N2 — deliberately does NOT clear
+        // `droppedCountTracker`'s entry for `lifetimeID` here: this
+        // actor's `invalidateSurface` and the teardown coordinator's own
+        // final drain are two independently-scheduled fire-and-forget
+        // Tasks with no ordering between them (both are triggered
+        // separately off `GhosttyNSView`'s teardown, never awaited
+        // against each other), so whichever runs first must not
+        // invalidate the baseline the other still needs. The teardown
+        // coordinator's own final drain — which IS provably the very
+        // last possible report for this lifetime, since the surface is
+        // freed immediately after it runs — is where that cleanup
+        // actually belongs; see `TerminalSurfaceRuntimeTeardownCoordinator
+        // .defaultDrainExternalHoverDiagnostics`.
     }
 }
