@@ -1,3 +1,4 @@
+import CMUXDebugLog
 import Foundation
 import GhosttyKit
 import os
@@ -116,6 +117,30 @@ import CmuxTerminalCore
             },
             diagnosticsEnabled: diagnosticsEnabled
         )
+    }
+
+    /// Review round2 B4 completion condition #5's observable: `logRead`/
+    /// `logResolve`/`logSetter` write through the REAL `DebugEventLog`
+    /// sink (`logDebugEvent`), whose append queue is serial/FIFO — a
+    /// sentinel logged AFTER the actions under test is therefore
+    /// guaranteed to land on disk strictly after whatever those actions
+    /// wrote, once the sentinel itself is observed. Bounded poll, never a
+    /// fixed `sleep`.
+    private static func waitForLogSentinel(
+        _ sentinel: String, timeout: Duration = .seconds(2)
+    ) async throws -> String {
+        let deadline = ContinuousClock.now + timeout
+        while true {
+            if let contents = try? String(contentsOfFile: DebugEventLog.currentLogPath(), encoding: .utf8),
+               contents.contains(sentinel) {
+                return contents
+            }
+            if ContinuousClock.now >= deadline {
+                struct TimedOutWaitingForSentinel: Error {}
+                throw TimedOutWaitingForSentinel()
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
     }
 
     @Test func previousDirectionMaterializesRowsWithoutOffByOneAtNonzeroViewportOffset() async {
@@ -803,6 +828,101 @@ import CmuxTerminalCore
         #expect(counts.drainCalls == 0, "gate OFF must never drain on the render-trigger path either")
     }
 
+    /// Review round2 B4 — completion condition #5: with the injected gate
+    /// ON, `resolveFully`'s `stage=read` line must appear via the REAL
+    /// `DebugEventLog` sink carrying the exact `newlineCount`/
+    /// `rawEntryCount`/`expectedRows` this fixture's text implies (also
+    /// covers additional clarification 1: `expectedRows` restored
+    /// alongside `topRow`/`rowCount`); with the gate OFF, NO such line
+    /// appears at all, which is the observable proxy for "the metric
+    /// computation behind it never ran either" (both live inside the
+    /// SAME `if diagnosticsOn` block in `resolveFully`, so one cannot
+    /// happen without the other).
+    ///
+    /// Before this fix, `logRead`'s own internal guard checked the
+    /// STATIC `ExternalHoverDiagnosticsGate.isEnabled` (always `false` in
+    /// a `swift test` process) instead of the actor's injected
+    /// `diagnosticsEnabled`, so an injected `{ true }` here would have
+    /// produced NO line at all — exactly the "static vs. injected gate
+    /// mixing" the review flagged, and exactly why this test fails
+    /// against the pre-fix code.
+    @Test func gateOnEmitsTheExactReadMetricsGateOffEmitsNoLineAtAll() async throws {
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let mirror = HoverCallbackMirror()
+        let mailboxCoordinator = Self.makeCoordinator()
+
+        // `Self.physicalRowsText` is `previousRowText + "\n" + clickedRowText
+        // + "\n"` — exactly 2 newlines, so a bare `omittingEmptySubsequences:
+        // false` split would yield 3 raw entries.
+        let expectedNewlineCount = 2
+        let expectedRawEntryCount = 3
+
+        func run(diagnosticsOn: Bool, surfaceSerial: UInt64, requestGeneration: UInt64) async {
+            let lifetimeID = Self.makeLifetime()
+            let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+            defer { surface.deallocate() }
+            mirror.publish(.init(
+                lifetimeID: lifetimeID, hoverEventID: requestGeneration, eligible: true, visible: true
+            ))
+            let service = makeService(
+                teardownCoordinator: teardownCoordinator, counts: counts,
+                diagnosticsEnabled: { diagnosticsOn }
+            )
+            await service.submit(makeRequest(
+                lifetimeID: lifetimeID, mirror: mirror, coordinator: mailboxCoordinator,
+                surface: surface, cell: ExternalHoverGridCell(row: 5, column: 0),
+                requestGeneration: requestGeneration, surfaceSerial: surfaceSerial
+            )).value
+        }
+
+        // Distinctive, effectively-unique markers so a substring search
+        // can never be confused with another test's or a stale run's line.
+        let startSentinel = "cmux-test-start-\(UUID().uuidString)"
+        let onSerial: UInt64 = 987_654_321
+        let onEvent: UInt64 = 111_222_333
+        let offSerial: UInt64 = 987_654_322
+        let offEvent: UInt64 = 111_222_334
+        let endSentinel = "cmux-test-end-\(UUID().uuidString)"
+
+        logDebugEvent(startSentinel)
+        await run(diagnosticsOn: true, surfaceSerial: onSerial, requestGeneration: onEvent)
+        await run(diagnosticsOn: false, surfaceSerial: offSerial, requestGeneration: offEvent)
+        logDebugEvent(endSentinel)
+
+        let contents = try await Self.waitForLogSentinel(endSentinel)
+        guard let startRange = contents.range(of: startSentinel),
+              let endRange = contents.range(of: endSentinel) else {
+            Issue.record("expected both sentinels to be present in the log file")
+            return
+        }
+        let window = contents[startRange.upperBound..<endRange.lowerBound]
+
+        let onLinePrefix = "stage=read surfaceSerial=\(onSerial) event=\(onEvent)"
+        guard let onLine = window.components(separatedBy: "\n").first(where: { $0.contains(onLinePrefix) }) else {
+            Issue.record("expected a stage=read line for surfaceSerial=\(onSerial) event=\(onEvent) with gate ON")
+            return
+        }
+        #expect(onLine.contains("outcome=accepted"), "the fixture resolves successfully, so this must be the accepted line")
+        #expect(onLine.contains("expectedRows="), "additional clarification 1: expectedRows must be present alongside topRow/rowCount")
+        #expect(
+            onLine.contains("newlineCount=\(expectedNewlineCount)"),
+            "the fixture's physicalRowsText has exactly \(expectedNewlineCount) newlines"
+        )
+        #expect(
+            onLine.contains("rawEntryCount=\(expectedRawEntryCount)"),
+            "rawEntryCount must be newlineCount + 1, derived without allocating an array"
+        )
+        #expect(
+            onLine.contains("textBytes=\(Self.physicalRowsText.utf8.count)"),
+            "textBytes must be the real read text's byte count"
+        )
+        #expect(
+            !window.contains("surfaceSerial=\(offSerial)"),
+            "gate OFF must never emit a stage=read line — the same branch that would compute its metrics never runs"
+        )
+    }
+
     /// Review B2: render demand must be armed BEFORE `setterCall` runs —
     /// not after `callSetterAndRecordPending` returns — since Ghostty's
     /// real setter triggers `queueRender()` synchronously from inside the
@@ -810,37 +930,65 @@ import CmuxTerminalCore
     /// directly: the injected `setterCall` closure records its own
     /// position in the SAME order log the demand closure writes to, so
     /// this pins the actual ordering rather than merely the end state.
-    @Test func demandIsArmedBeforeSetterCallRunsNotAfterItReturns() {
-        final class Order: @unchecked Sendable {
-            var events: [String] = []
-        }
-        let order = Order()
+    /// Review round2 B1: the earlier version of this test injected a
+    /// synchronous recorder closure for `manageDiagnosticsRenderDemand`,
+    /// which never exercised the real async/sync boundary production
+    /// callers cross — `GhosttyNSView` used to hop
+    /// `DispatchQueue.main.async` before touching its render-demand
+    /// retention, so the renderer-thread-visible counter could still read
+    /// `isActive == false` well after `callSetterAndRecordPending`
+    /// returned, exactly when Ghostty's synchronous in-setter
+    /// `queueRender()` needed it already retained. This version wires the
+    /// REAL `RenderDemandActivationTracker` + `RenderDemandCounter` pair
+    /// (the same types `GhosttyNSView` holds) behind the coordinator's
+    /// `manageDiagnosticsRenderDemand` closure, using the identical
+    /// one-line synchronous delegate production now uses, and asserts the
+    /// counter is already `isActive` from INSIDE the setter closure —
+    /// before `callSetterAndRecordPending` has returned. Reintroducing an
+    /// async hop in that closure would leave `isActive == false` at this
+    /// point (nothing pumps a run loop synchronously in a unit test), so
+    /// this test fails exactly the way the review's counterexample
+    /// describes if the regression comes back.
+    @Test func productionRenderDemandTrackerIsActiveInsideTheSetterClosureNotAfterItReturns() {
+        let tracker = RenderDemandActivationTracker()
         let coordinator = ExternalHoverOwnerCoordinator(
             scheduler: { $0() },
             project: { _ in },
-            manageDiagnosticsRenderDemand: { active in order.events.append(active ? "arm" : "release") },
+            manageDiagnosticsRenderDemand: { active in tracker.setActive(active) },
             diagnosticsEnabled: { true }
         )
+        var isActiveInsideSetterClosure = false
         let token = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") {
-            order.events.append("queueRenderEquivalent")
+            isActiveInsideSetterClosure = tracker.counter.isActive
             return HoverActivationTokenValue(bits: (1, 1, 1, 1))
         }
         #expect(token != nil)
         #expect(
-            order.events == ["arm", "queueRenderEquivalent"],
-            "demand must be armed strictly before the setter's own synchronous render trigger can fire"
+            isActiveInsideSetterClosure,
+            "renderer-thread-visible demand must already be active by the time Ghostty's synchronous setter can queueRender(), not on some later async turn"
         )
+        #expect(tracker.counter.isActive, "demand stays retained after the setter call returns too")
     }
 
-    /// Review B2: two overlapping activations (event 1 then event 2, both
-    /// still pending) must keep render demand retained across both; the
-    /// SECOND setter call must not re-arm (it's already retained), and
-    /// recovering EITHER event's terminal entry alone must not release
-    /// demand while the other event is still unaccounted for — only once
-    /// every event that armed it has its own terminal entry recovered
-    /// does demand actually release. This is the exact liveness bug an
-    /// "any entry drained ⇒ release" policy would fail.
-    @Test func overlappingActivationsOnlyReleaseDemandOnceEveryArmedEventIsTerminal() {
+    /// Review round2 B2: the earlier version of this test manually
+    /// injected A's own terminal entry via
+    /// `noteDiagnosticsTerminalEntry(event: 1)` AFTER B's setter had
+    /// already succeeded — an assumption that doesn't hold under
+    /// Ghostty's real single-activation-per-surface semantics.
+    /// `renderer_state.mouse.external_hover` holds exactly ONE
+    /// active/pending override per surface: once B's setter call mints a
+    /// new token for the SAME surface, A's own terminal ring entry will
+    /// simply never be generated — there is no later event that could
+    /// ever deliver it. This version models the real flow instead: A's
+    /// setter succeeds, then (before any render) B's setter succeeds too
+    /// — superseding A at the Ghostty layer — and only B's FIRST verdict
+    /// ever arrives. Demand must still release once B reaches its own
+    /// terminal entry, even though A's terminal entry never separately
+    /// arrives; before the B2 fix, A's stale arm would have left
+    /// `pendingDiagnosticsRenderEvents` non-empty forever and this
+    /// `noteDiagnosticsTerminalEntry(event: 2)` alone would never release
+    /// demand.
+    @Test func supersedingSetterReleasesThePriorEventsDemandSoOnlyTheNewOnesTerminalEntryIsNeeded() {
         final class Order: @unchecked Sendable {
             var values: [Bool] = []
         }
@@ -857,13 +1005,46 @@ import CmuxTerminalCore
         _ = coordinator.callSetterAndRecordPending(event: 2, path: "/tmp/b") {
             HoverActivationTokenValue(bits: (2, 2, 2, 2))
         }
-        #expect(order.values == [true], "a second overlapping activation must not re-arm an already-armed demand")
+        #expect(order.values == [true], "B's successful setter must not re-arm an already-armed demand")
+
+        // Only B's first verdict ever arrives — A's own terminal entry
+        // never will, exactly as Ghostty's real single-activation
+        // semantics dictate.
+        coordinator.noteDiagnosticsTerminalEntry(event: 2)
+        #expect(
+            order.values == [true, false],
+            "B superseding A must have released A's stale arm, so B's own terminal entry alone can release the shared demand"
+        )
+    }
+
+    /// Review round2 B2's own carve-out: a REJECTED setter call must NOT
+    /// supersede the prior armed event — Ghostty's real core activation
+    /// for A is left completely untouched by a rejection, so A's own
+    /// terminal ring entry can still legitimately arrive later and must
+    /// remain the thing demand waits for.
+    @Test func rejectedSetterDoesNotSupersedeThePriorArmedEventsDemand() {
+        final class Order: @unchecked Sendable {
+            var values: [Bool] = []
+        }
+        let order = Order()
+        let coordinator = ExternalHoverOwnerCoordinator(
+            scheduler: { $0() },
+            project: { _ in },
+            manageDiagnosticsRenderDemand: { active in order.values.append(active) },
+            diagnosticsEnabled: { true }
+        )
+        _ = coordinator.callSetterAndRecordPending(event: 1, path: "/tmp/a") {
+            HoverActivationTokenValue(bits: (1, 1, 1, 1))
+        }
+        let rejected = coordinator.callSetterAndRecordPending(event: 2, path: "/tmp/b") { nil }
+        #expect(rejected == nil)
+        #expect(order.values == [true], "a rejected setter must not touch any other event's demand bookkeeping")
 
         coordinator.noteDiagnosticsTerminalEntry(event: 1)
-        #expect(order.values == [true], "event 1's terminal entry must not release demand while event 2 is still pending")
-
-        coordinator.noteDiagnosticsTerminalEntry(event: 2)
-        #expect(order.values == [true, false], "demand releases only once every armed event has reached its own terminal entry")
+        #expect(
+            order.values == [true, false],
+            "A's own terminal entry must still release demand — the rejection left A's real activation and arm intact"
+        )
     }
 
     /// Review B3: the REAL Cmd-release production order — the mirror is
@@ -903,6 +1084,60 @@ import CmuxTerminalCore
         #expect(counts.clearedTokens == [mintedToken])
     }
 
+    /// Review round2 B3: the REAL Cmd-release production RACE —
+    /// `ghostty_surface_mouse_pos`-triggered input-time invalidation (the
+    /// native inactive-transition + `noteExternalInactive` cache-clear
+    /// path) can complete BEFORE the async Cmd-release withdrawal ever
+    /// runs, clearing both the mailbox's accepted owner AND the actor's
+    /// own cache first. `tokenToClear == nil` is then a legitimate
+    /// outcome — not proof there is nothing left to recover: a diagnostic
+    /// entry can still be sitting in the ring with no other trigger left
+    /// to reach it. Before the B3 fix, `withdrawCurrentCandidate`
+    /// returned before ever acquiring a lease or draining once
+    /// `tokenToClear` was `nil`, silently dropping that entry forever.
+    @Test func withdrawalStillDrainsWhenInactiveTransitionAndCacheInvalidationRaceAheadOfIt() async {
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let mirror = HoverCallbackMirror()
+        let mailboxCoordinator = Self.makeCoordinator()
+        let mintedToken = HoverActivationTokenValue(bits: (4, 4, 4, 4))
+        let service = makeService(teardownCoordinator: teardownCoordinator, counts: counts, setterResult: mintedToken)
+
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: true, visible: true))
+        let request = makeRequest(
+            lifetimeID: lifetimeID, mirror: mirror, coordinator: mailboxCoordinator,
+            surface: surface, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 1
+        )
+        await service.submit(request).value
+        #expect(mailboxCoordinator.currentMailbox.pending?.token == mintedToken)
+
+        // Ghostty's real ack promotes pending -> accepted owner.
+        _ = mailboxCoordinator.receiveTransition(token: mintedToken, active: true)
+
+        // The race: input-time invalidation clears the mailbox's owner
+        // AND the actor's own cache BEFORE the Cmd-release withdrawal
+        // below ever runs — exactly the ordering the review describes.
+        _ = mailboxCoordinator.receiveTransition(token: mintedToken, active: false)
+        await service.noteExternalInactive(lifetimeID: lifetimeID, token: mintedToken).value
+        #expect(mailboxCoordinator.currentMailbox.acceptedOwner == nil)
+
+        // `submit` above already ran its own "setter 直後" drain once —
+        // isolate the withdrawal's own drain by taking a delta from here.
+        let drainCallsBeforeWithdrawal = counts.drainCalls
+
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: false, visible: true))
+        await service.withdrawCurrentCandidate(request: request, reason: "cmdRelease")
+
+        #expect(counts.clearCalls == 0, "there is no token left to clear — callClear must not be called")
+        #expect(
+            counts.drainCalls == drainCallsBeforeWithdrawal + 1,
+            "the withdrawal must still drain exactly once so a waiting ring entry isn't stranded"
+        )
+    }
+
     /// Review B5: `ExternalHoverWorkService` reports its dropped-count
     /// deltas into the SAME `ExternalHoverDroppedCountTracker` instance
     /// its `teardownCoordinator` dependency exposes — not merely an
@@ -936,6 +1171,64 @@ import CmuxTerminalCore
             teardownCoordinator.droppedCountTracker.debugPreviousDroppedCount(for: lifetimeID) == 12,
             "the teardown coordinator's own tracker must observe the actor's report directly, since they share one instance"
         )
+    }
+
+    /// Review round2 B5 — completion condition #4: the REAL numeric
+    /// `surfaceSerial` a normal request carries (and that its own
+    /// `stage=read`/`stage=setter` log lines show, via `DebugEventLog`'s
+    /// real sink) is the EXACT same value
+    /// `TerminalSurfaceRuntimeTeardownCoordinator.defaultDrainExternalHoverDiagnostics`
+    /// would read for the SAME `lifetimeID` — proving the normal-lifecycle
+    /// lines and the final teardown line can join on `(surfaceSerial,
+    /// event)`, per design v4's correlation-key contract. Read straight
+    /// off `teardownCoordinator.surfaceSerialRegistry` (the literal same
+    /// instance `defaultDrainExternalHoverDiagnostics` reads — see that
+    /// property's own doc), not a value that merely happens to match.
+    ///
+    /// Before this fix, the teardown drain had no such registry at all
+    /// and unconditionally formatted `surfaceSerial=0` — this test's
+    /// core assertion (`registrySerial == realSurfaceSerial`, with
+    /// `realSurfaceSerial != 0`) fails against that pre-fix shape.
+    @Test func normalPathAndTeardownDrainAgreeOnTheSameNumericSurfaceSerial() async throws {
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let mirror = HoverCallbackMirror()
+        let mailboxCoordinator = Self.makeCoordinator()
+        let realSurfaceSerial: UInt64 = 424_242
+        let requestGeneration: UInt64 = 7
+
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: requestGeneration, eligible: true, visible: true))
+        let service = makeService(teardownCoordinator: teardownCoordinator, counts: counts)
+
+        let sentinelBefore = "cmux-test-start-\(UUID().uuidString)"
+        logDebugEvent(sentinelBefore)
+        await service.submit(makeRequest(
+            lifetimeID: lifetimeID, mirror: mirror, coordinator: mailboxCoordinator,
+            surface: surface, cell: ExternalHoverGridCell(row: 5, column: 0),
+            requestGeneration: requestGeneration, surfaceSerial: realSurfaceSerial
+        )).value
+        let sentinelAfter = "cmux-test-end-\(UUID().uuidString)"
+        logDebugEvent(sentinelAfter)
+        let contents = try await Self.waitForLogSentinel(sentinelAfter)
+        guard let startRange = contents.range(of: sentinelBefore),
+              let endRange = contents.range(of: sentinelAfter) else {
+            Issue.record("expected both sentinels to be present in the log file")
+            return
+        }
+        let window = contents[startRange.upperBound..<endRange.lowerBound]
+        #expect(
+            window.contains("stage=read surfaceSerial=\(realSurfaceSerial) event=\(requestGeneration)"),
+            "the normal path's own read-stage line must carry the real surfaceSerial"
+        )
+
+        // The literal same instance/lookup `defaultDrainExternalHoverDiagnostics`
+        // uses for its final drain line.
+        let registrySerial = teardownCoordinator.surfaceSerialRegistry.serial(for: lifetimeID)
+        #expect(registrySerial == realSurfaceSerial)
+        #expect(realSurfaceSerial != 0, "a zero serial would make this assertion pass trivially even pre-fix")
     }
 
     /// Review B3: a STALE withdrawal request (mismatched lifetime/event)

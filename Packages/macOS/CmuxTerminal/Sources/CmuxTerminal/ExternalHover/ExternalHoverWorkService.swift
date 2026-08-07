@@ -96,6 +96,12 @@ public actor ExternalHoverWorkService {
     /// EITHER path — that finds no NEW drops (design v4 §3.3).
     private let droppedCountTracker: ExternalHoverDroppedCountTracker
 
+    /// (C) diagnostics — review round2 B5: shared with
+    /// `teardownCoordinator`'s own final teardown drain the same way
+    /// `droppedCountTracker` is — see `ExternalHoverSurfaceSerialRegistry`'s
+    /// own doc.
+    private let surfaceSerialRegistry: ExternalHoverSurfaceSerialRegistry
+
     private var cachesByLifetime: [RuntimeSurfaceLifetimeID: ExternalHoverCandidateCache] = [:]
     /// The highest `requestGeneration` seen for each lifetime, updated
     /// unconditionally at the START of every `process(_:)` call — this is
@@ -148,6 +154,7 @@ public actor ExternalHoverWorkService {
         // shared rather than each side keeping (or, before this fix, one
         // side not even keeping) its own.
         self.droppedCountTracker = teardownCoordinator.droppedCountTracker
+        self.surfaceSerialRegistry = teardownCoordinator.surfaceSerialRegistry
     }
 
     /// The ONLY entry point `GhosttyNSView`'s AppKit event path calls
@@ -244,7 +251,11 @@ public actor ExternalHoverWorkService {
     private func isAuthorizedForWithdrawal(_ request: ExternalHoverWorkRequest) -> Bool {
         let verdict = withdrawalAuthorizationVerdict(request)
 #if DEBUG
-        if ExternalHoverDiagnosticsGate.isEnabled {
+        // Review round2 B4: the injected `diagnosticsEnabled()`, not the
+        // static gate directly — same "one consistent snapshot" rationale
+        // as `resolveFully`/`logSetter`, so this stays consistent and
+        // testable via the same seam.
+        if diagnosticsEnabled() {
             switch verdict {
             case .authorized:
                 logDebugEvent(
@@ -265,7 +276,9 @@ public actor ExternalHoverWorkService {
     private func isCurrent(_ request: ExternalHoverWorkRequest, checkpoint: String) -> Bool {
         let verdict = currentnessVerdict(request)
 #if DEBUG
-        if ExternalHoverDiagnosticsGate.isEnabled {
+        // Review round2 B4: same rationale as `isAuthorizedForWithdrawal`
+        // above — the injected gate, not the static one.
+        if diagnosticsEnabled() {
             switch verdict {
             case .current:
                 logDebugEvent(
@@ -283,7 +296,19 @@ public actor ExternalHoverWorkService {
         return verdict.isCurrent
     }
 
+    /// Review round2 B5: called unconditionally (never gated) at the top
+    /// of every public entry point that receives a request — a cheap
+    /// dictionary write, not a diagnostics side effect itself; it's the
+    /// LOOKUP in `defaultDrainExternalHoverDiagnostics` that the gate
+    /// actually guards. Registering here, rather than only where the
+    /// diagnostics gate happens to be on, is what guarantees a lifetime's
+    /// serial is already known by the time its final teardown drain runs.
+    private func rememberSurfaceSerial(_ request: ExternalHoverWorkRequest) {
+        surfaceSerialRegistry.register(request.surfaceSerial, for: request.lifetimeID)
+    }
+
     private func process(_ request: ExternalHoverWorkRequest) async {
+        rememberSurfaceSerial(request)
         latestRequestGenerationByLifetime[request.lifetimeID] = max(
             latestRequestGenerationByLifetime[request.lifetimeID] ?? 0,
             request.requestGeneration
@@ -322,6 +347,18 @@ public actor ExternalHoverWorkService {
     /// unreadable text, or the read lease was refused).
     private func resolveFully(_ request: ExternalHoverWorkRequest) async -> ExternalHoverCandidateCache? {
 #if DEBUG
+        // Review round2 B4: ONE snapshot for this whole call — the
+        // injected `diagnosticsEnabled()` (never the static
+        // `ExternalHoverDiagnosticsGate.isEnabled` directly), matching
+        // every other gated call this actor makes and making the gate
+        // itself injectable/testable here too. Every metric computation
+        // AND log call below lives inside `if diagnosticsOn { ... }` —
+        // never computed-then-passed-to-a-gated-log-function, which is
+        // what let `newlineCount`/`rawEntryCount`/`textBytes` scan/
+        // allocate on every call regardless of the gate before this fix
+        // (design v4 §7 guard 4: "gate OFF ⇒ no allocation/ring/demand
+        // work").
+        let diagnosticsOn = diagnosticsEnabled()
         // Review B4: `topRow`/`rowCount` (the read window's own geometry,
         // not folded into a differently-named field), plus `newlineCount`/
         // `rawEntryCount`/`splitResultCount` — independent, purely
@@ -330,17 +367,23 @@ public actor ExternalHoverWorkService {
         // `splitPhysicalViewportRows`'s own judgment (guard 1): `newlineCount`
         // is the raw `\n` count, `rawEntryCount` is what a bare newline
         // split yields BEFORE that function's own trailing-empty trim/pad,
-        // and `splitResultCount` is its actual output count.
+        // and `splitResultCount` is its actual output count. Callers gate
+        // with `diagnosticsOn` themselves — this no longer re-checks the
+        // gate internally. `expectedRows` is design v4's own read-schema
+        // field (what the read WANTED, i.e. `Int(rowCount)`) — round1's B4
+        // fix dropped it when adding `topRow`/`rowCount`, but v4 specifies
+        // all three, so it stays alongside them even though its value is
+        // always identical to `rowCount` here.
         func logRead(
             outcome: String, reason: String? = nil, topRow: UInt32 = 0, rowCount: UInt32 = 0,
-            textBytes: Int = 0, newlineCount: Int = 0, rawEntryCount: Int = 0, splitResultCount: Int = 0
+            expectedRows: Int = 0, textBytes: Int = 0, newlineCount: Int = 0, rawEntryCount: Int = 0,
+            splitResultCount: Int = 0
         ) {
-            guard ExternalHoverDiagnosticsGate.isEnabled else { return }
             logDebugEvent(
                 "link.externalHover stage=read surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
-                "topRow=\(topRow) rowCount=\(rowCount) textBytes=\(textBytes) newlineCount=\(newlineCount) " +
-                "rawEntryCount=\(rawEntryCount) splitResultCount=\(splitResultCount) outcome=\(outcome)" +
-                (reason.map { " reason=\($0)" } ?? "")
+                "topRow=\(topRow) rowCount=\(rowCount) expectedRows=\(expectedRows) textBytes=\(textBytes) " +
+                "newlineCount=\(newlineCount) rawEntryCount=\(rawEntryCount) splitResultCount=\(splitResultCount) " +
+                "outcome=\(outcome)" + (reason.map { " reason=\($0)" } ?? "")
             )
         }
         // `candidateLength`: the resolved candidate's path LENGTH only
@@ -348,12 +391,13 @@ public actor ExternalHoverWorkService {
         // `directionsTried`: `seed.directions.count` — 1 for an
         // unambiguous seed, 2 for a bare-relative seed that tries both
         // `.previous` and `.next` — read straight off the seed the
-        // resolver itself already built, never re-derived.
+        // resolver itself already built, never re-derived. Callers gate
+        // with `diagnosticsOn` themselves — this no longer re-checks the
+        // gate internally.
         func logResolve(
             outcome: String, reason: String? = nil, spanCount: Int = 0,
             candidateLength: Int = 0, directionsTried: Int = 0
         ) {
-            guard ExternalHoverDiagnosticsGate.isEnabled else { return }
             logDebugEvent(
                 "link.externalHover stage=resolve surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
                 "spanCount=\(spanCount) candidateLength=\(candidateLength) directionsTried=\(directionsTried) " +
@@ -366,7 +410,9 @@ public actor ExternalHoverWorkService {
         let rowCount = min(3, request.viewportRowCount - topRow)
         guard rowCount > 0 else {
 #if DEBUG
-            logRead(outcome: "rejected", reason: "noRowsInViewport", topRow: topRow, rowCount: rowCount)
+            if diagnosticsOn {
+                logRead(outcome: "rejected", reason: "noRowsInViewport", topRow: topRow, rowCount: rowCount, expectedRows: Int(rowCount))
+            }
 #endif
             return nil
         }
@@ -379,7 +425,9 @@ public actor ExternalHoverWorkService {
             surface: request.surface
         ) else {
 #if DEBUG
-            logRead(outcome: "rejected", reason: "leaseRefused", topRow: topRow, rowCount: rowCount)
+            if diagnosticsOn {
+                logRead(outcome: "rejected", reason: "leaseRefused", topRow: topRow, rowCount: rowCount, expectedRows: Int(rowCount))
+            }
 #endif
             return nil
         }
@@ -387,46 +435,69 @@ public actor ExternalHoverWorkService {
         await teardownCoordinator.releaseExternalHoverLease(readLease)
         guard let text else {
 #if DEBUG
-            logRead(outcome: "rejected", reason: "readFailed", topRow: topRow, rowCount: rowCount)
+            if diagnosticsOn {
+                logRead(outcome: "rejected", reason: "readFailed", topRow: topRow, rowCount: rowCount, expectedRows: Int(rowCount))
+            }
 #endif
             return nil
         }
 #if DEBUG
-        let newlineCount = text.lazy.filter { $0 == "\n" }.count
-        let rawEntryCount = text.split(separator: "\n", omittingEmptySubsequences: false).count
+        // Review B4: computed ONLY when the gate is on, and allocation-
+        // free — `rawEntryCount` (what a bare `omittingEmptySubsequences:
+        // false` newline split would yield) is derived arithmetically from
+        // `newlineCount` (N delimiters ⇒ N+1 pieces) instead of actually
+        // calling `text.split(...)` and materializing that array.
+        var textBytes = 0
+        var newlineCount = 0
+        var rawEntryCount = 0
+        if diagnosticsOn {
+            textBytes = text.utf8.count
+            newlineCount = text.lazy.filter { $0 == "\n" }.count
+            rawEntryCount = newlineCount + 1
+        }
 #endif
 
         guard let lines = text.splitPhysicalViewportRows(expectedRows: Int(rowCount)) else {
 #if DEBUG
-            logRead(
-                outcome: "rejected", reason: "splitFailed", topRow: topRow, rowCount: rowCount,
-                textBytes: text.utf8.count, newlineCount: newlineCount, rawEntryCount: rawEntryCount
-            )
+            if diagnosticsOn {
+                logRead(
+                    outcome: "rejected", reason: "splitFailed", topRow: topRow, rowCount: rowCount,
+                    expectedRows: Int(rowCount), textBytes: textBytes, newlineCount: newlineCount,
+                    rawEntryCount: rawEntryCount
+                )
+            }
 #endif
             return nil
         }
         let clickedIndex = Int(clickedRow - topRow)
         guard lines.indices.contains(clickedIndex) else {
 #if DEBUG
-            logRead(
-                outcome: "rejected", reason: "clickedIndexOutOfBounds", topRow: topRow, rowCount: rowCount,
-                textBytes: text.utf8.count, newlineCount: newlineCount, rawEntryCount: rawEntryCount,
-                splitResultCount: lines.count
-            )
+            if diagnosticsOn {
+                logRead(
+                    outcome: "rejected", reason: "clickedIndexOutOfBounds", topRow: topRow, rowCount: rowCount,
+                    expectedRows: Int(rowCount), textBytes: textBytes, newlineCount: newlineCount,
+                    rawEntryCount: rawEntryCount, splitResultCount: lines.count
+                )
+            }
 #endif
             return nil
         }
         let clickedLine = lines[clickedIndex]
 #if DEBUG
-        logRead(
-            outcome: "accepted", topRow: topRow, rowCount: rowCount, textBytes: text.utf8.count,
-            newlineCount: newlineCount, rawEntryCount: rawEntryCount, splitResultCount: lines.count
-        )
+        if diagnosticsOn {
+            logRead(
+                outcome: "accepted", topRow: topRow, rowCount: rowCount, expectedRows: Int(rowCount),
+                textBytes: textBytes, newlineCount: newlineCount, rawEntryCount: rawEntryCount,
+                splitResultCount: lines.count
+            )
+        }
 #endif
 
         guard let seed = resolver.wrappedPathSeed(in: clickedLine, column: request.cell.column, cwd: request.cwd) else {
 #if DEBUG
-            logResolve(outcome: "rejected", reason: "noSeed")
+            if diagnosticsOn {
+                logResolve(outcome: "rejected", reason: "noSeed")
+            }
 #endif
             return nil
         }
@@ -436,7 +507,9 @@ public actor ExternalHoverWorkService {
             seed: seed, previousRow: previousLine, nextRow: nextLine, cwd: request.cwd
         ) else {
 #if DEBUG
-            logResolve(outcome: "rejected", reason: "noCandidate", directionsTried: seed.directions.count)
+            if diagnosticsOn {
+                logResolve(outcome: "rejected", reason: "noCandidate", directionsTried: seed.directions.count)
+            }
 #endif
             return nil
         }
@@ -453,18 +526,22 @@ public actor ExternalHoverWorkService {
         }
         guard ranges.count == resolved.cellSpans.count else {
 #if DEBUG
-            logResolve(
-                outcome: "rejected", reason: "rangeConversionFailed", spanCount: resolved.cellSpans.count,
-                candidateLength: resolved.path.count, directionsTried: seed.directions.count
-            )
+            if diagnosticsOn {
+                logResolve(
+                    outcome: "rejected", reason: "rangeConversionFailed", spanCount: resolved.cellSpans.count,
+                    candidateLength: resolved.path.count, directionsTried: seed.directions.count
+                )
+            }
 #endif
             return nil
         }
 #if DEBUG
-        logResolve(
-            outcome: "accepted", spanCount: ranges.count, candidateLength: resolved.path.count,
-            directionsTried: seed.directions.count
-        )
+        if diagnosticsOn {
+            logResolve(
+                outcome: "accepted", spanCount: ranges.count, candidateLength: resolved.path.count,
+                directionsTried: seed.directions.count
+            )
+        }
 #endif
 
         return ExternalHoverCandidateCache(
@@ -497,9 +574,18 @@ public actor ExternalHoverWorkService {
         // computed here purely for human-readable diagnostics — never a
         // second accept/reject judgment (guard 1): the actual accept/
         // reject decision is `minted != nil`, made by the real setter
-        // call/lease below, not by these booleans.
-        func logSetter(outcome: String, reason: String? = nil) {
-            guard ExternalHoverDiagnosticsGate.isEnabled else { return }
+        // call/lease below, not by these booleans. These are host cache/
+        // request-computed geometric preflight facts, distinct from
+        // Ghostty's own live-pointer setter-instant verdict (`minted`) —
+        // logged for interpretation only, never fed back into an accept/
+        // reject decision.
+        //
+        // Review round2 B4: uses the injected `diagnosticsEnabled()`
+        // (never the static `ExternalHoverDiagnosticsGate.isEnabled`
+        // directly), matching `resolveFully`'s own gate and making this
+        // testable the same way.
+        func logSetter(outcome: String, reason: String) {
+            guard diagnosticsEnabled() else { return }
             let rangesInScope = cache.ranges.allSatisfy { range in
                 UInt32(range.row) >= cache.topRow && UInt32(range.row) < cache.topRow + cache.rowCount
             }
@@ -512,7 +598,7 @@ public actor ExternalHoverWorkService {
                 "rangeCount=\(cache.ranges.count) textBytes=\(cache.physicalRowsText.utf8.count) " +
                 "scopeTopRow=\(cache.topRow) scopeRowCount=\(cache.rowCount) " +
                 "rangesInScope=\(rangesInScope) clickedCellContained=\(clickedCellContained) " +
-                "outcome=\(outcome)" + (reason.map { " reason=\($0)" } ?? "")
+                "outcome=\(outcome) reason=\(reason)"
             )
         }
 #endif
@@ -540,7 +626,13 @@ public actor ExternalHoverWorkService {
             )
         }
 #if DEBUG
-        logSetter(outcome: minted != nil ? "accepted" : "rejected")
+        // Review round2 additional clarification 2: every `stage=setter`
+        // line now carries a `reason` — `none` for an accepted setter,
+        // `ghosttyRejected` for Ghostty's own real-time reject (the ONE
+        // rejection cause besides `leaseRefused` above) — closing the
+        // schema gap where only the lease-refusal path had a `reason`
+        // field at all.
+        logSetter(outcome: minted != nil ? "accepted" : "rejected", reason: minted != nil ? "none" : "ghosttyRejected")
 #endif
         // (C) diagnostics — "setter 直後" trigger (design v4 §3.4):
         // drains synchronously while `setterLease` is still held, so a
@@ -670,6 +762,7 @@ public actor ExternalHoverWorkService {
     /// invalidation trigger (Cmd release, selection, remote, cwd/scroll/
     /// resize, visibility loss, teardown) — `reason` is diagnostic only.
     public func withdrawCurrentCandidate(request: ExternalHoverWorkRequest, reason: String) async {
+        rememberSurfaceSerial(request)
         // A stale request must not clear a newer owner — but (review B3)
         // this is NOT `currentnessVerdict`: the real Cmd-release path
         // publishes `eligible == false` as the very trigger for this
@@ -680,19 +773,34 @@ public actor ExternalHoverWorkService {
         let removedToken = cachesByLifetime.removeValue(forKey: request.lifetimeID)?.activationToken
         let removedOwner = request.coordinator.withdrawUnconditionally()
         let tokenToClear = removedToken ?? removedOwner?.token
-        guard let tokenToClear else { return }
+
+        // (C) diagnostics — review round2 B3: the real Cmd-release
+        // production order lets `ghostty_surface_mouse_pos`-triggered
+        // input-time invalidation (the native inactive-transition/
+        // `noteExternalInactive` path) clear the cache and mailbox token
+        // BEFORE this async withdrawal ever runs, so `tokenToClear == nil`
+        // here is a legitimate outcome, not proof there is nothing left to
+        // recover — a diagnostic entry can still be sitting in the ring
+        // with no other trigger left to reach it. Only skip the
+        // lease/drain entirely when there is truly nothing to do: no token
+        // AND diagnostics off (so `drainAndLog` would no-op anyway).
+        guard tokenToClear != nil || diagnosticsEnabled() else { return }
 
         guard let lease = await teardownCoordinator.acquireExternalHoverLease(
             lifetimeID: request.lifetimeID,
             surface: request.surface
         ) else { return }
-        callClear(lease, tokenToClear)
+        if let tokenToClear {
+            callClear(lease, tokenToClear)
+        }
         // (C) diagnostics — design v4 §8 drain-liveness requirement 3:
         // "Cmd release後、追加のmouseMovedなしにinput invalidation/最終entry
         // が回収される". `withdrawCurrentCandidate` is exactly what a Cmd
         // release calls (via `clearExternalHoverCandidate`) — piggybacks
         // on the lease this clear call already acquired rather than
-        // introducing a fourth trigger.
+        // introducing a fourth trigger. Runs even when there was no
+        // `tokenToClear` above, since the race this fix closes is
+        // precisely "the token is already gone but the ring entry isn't".
         drainAndLog(
             lease, lifetimeID: request.lifetimeID, surfaceSerial: request.surfaceSerial,
             coordinator: request.coordinator

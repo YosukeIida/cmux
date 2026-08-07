@@ -67,6 +67,11 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
     /// `nonisolated` teardown drain path without an `await`.
     public nonisolated let droppedCountTracker = ExternalHoverDroppedCountTracker()
 
+    /// (C) diagnostics — review round2 B5: shared with
+    /// `ExternalHoverWorkService` the same way `droppedCountTracker` is —
+    /// see `ExternalHoverSurfaceSerialRegistry`'s own doc.
+    public nonisolated let surfaceSerialRegistry = ExternalHoverSurfaceSerialRegistry()
+
     /// Creates the process's teardown coordinator.
     public init() {
         isolatedHibernationQueues = (
@@ -147,15 +152,17 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
     /// thread-safe type, and this makes no other coordinator-state
     /// access.
     ///
-    /// Disambiguated by `lifetimeID.surfaceID` rather than the numeric
-    /// `surfaceSerial` the setter/render-trigger lines use: this
-    /// coordinator has no `GhosttyNSView` in scope to read that value
-    /// from (it is an AppKit-layer counter, outside this package). The
-    /// surface's own UUID is a different identifier, but it is still a
-    /// STABLE per-surface disambiguator, which is the actual property
-    /// design v4 introduced `surfaceSerial` for — two surfaces whose
-    /// `event` counters collide at teardown time are still distinguishable
-    /// by it.
+    /// Review round2 B5: `surfaceSerialRegistry` (populated by
+    /// `ExternalHoverWorkService` off `request.surfaceSerial`, the ONLY
+    /// place this coordinator has access to the real value — see that
+    /// type's own doc) supplies the SAME numeric `surfaceSerial` the
+    /// normal read/resolve/setter lines use, so this final drain's lines
+    /// join on `(surfaceSerial, event)` with everything that came before
+    /// it for the SAME surface, exactly as design v4's correlation-key
+    /// contract requires. Falls back to `0` only if this lifetime was
+    /// never registered (no request ever submitted for it — nothing to
+    /// correlate either way). No separate `teardownSurfaceToken` field:
+    /// the review explicitly rejected the two-scheme split this replaces.
     nonisolated func defaultDrainExternalHoverDiagnostics(
         _ surface: ghostty_surface_t,
         _ lifetimeID: RuntimeSurfaceLifetimeID
@@ -173,23 +180,20 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
         let droppedDelta = droppedCountTracker.reportAndComputeDelta(
             lifetimeID: lifetimeID, cumulative: droppedCumulative
         )
+        let surfaceSerial = surfaceSerialRegistry.serial(for: lifetimeID) ?? 0
 #if DEBUG
-        let surfaceToken = lifetimeID.surfaceID.uuidString
         for index in 0..<count {
             let raw = buffer[index]
             let entry = ExternalHoverDiagEntryValue(
                 event: raw.event, source: raw.source, reason: raw.reason,
                 verdict: raw.verdict, flags: raw.flags, seq: raw.seq
             )
-            logDebugEvent(
-                "link.externalHover.diag " + entry.describeLine(surfaceSerial: 0) +
-                " teardownSurfaceToken=\(surfaceToken)"
-            )
+            logDebugEvent("link.externalHover.diag " + entry.describeLine(surfaceSerial: surfaceSerial))
         }
         if droppedDelta > 0 {
             logDebugEvent(
                 "link.externalHover stage=ghosttyDiag event=none aggregate=true droppedDelta=\(droppedDelta) " +
-                "teardown=true teardownSurfaceToken=\(surfaceToken)"
+                "teardown=true surfaceSerial=\(surfaceSerial)"
             )
         }
 #endif
@@ -201,8 +205,10 @@ public actor TerminalSurfaceRuntimeTeardownCoordinator {
         // immediately after this returns — so cleaning up its tracker
         // entry here can never race a still-pending or later report the
         // way doing it from `ExternalHoverWorkService.closeLifetime`
-        // could (see that method's own doc).
+        // could (see that method's own doc). `surfaceSerialRegistry` is
+        // cleaned up in the same spot, for the same reason.
         droppedCountTracker.closeLifetime(lifetimeID)
+        surfaceSerialRegistry.closeLifetime(lifetimeID)
     }
 
     /// Reads a bounded screen tail away from the main actor and before any

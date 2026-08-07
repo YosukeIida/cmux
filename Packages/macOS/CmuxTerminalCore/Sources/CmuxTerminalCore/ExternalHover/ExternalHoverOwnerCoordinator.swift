@@ -179,12 +179,28 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
             mailbox.setPending(.init(event: event, token: token, path: path))
             return token
         }()
-        if diagnosticsOn, token == nil {
-            // Rejected: this event's terminal outcome is already known
-            // synchronously (design v4's `setter reject` terminal
-            // condition) — no render will ever come for it, so there is
-            // nothing left for the render trigger to wait for.
-            releaseDiagnosticsDemand(for: event)
+        if diagnosticsOn {
+            if token == nil {
+                // Rejected: this event's terminal outcome is already known
+                // synchronously (design v4's `setter reject` terminal
+                // condition) — no render will ever come for it, so there is
+                // nothing left for the render trigger to wait for. The
+                // prior core activation (if any) is untouched by a
+                // rejection, so it must NOT be superseded here.
+                releaseDiagnosticsDemand(for: event)
+            } else {
+                // (C) diagnostics — review round2 B2: Ghostty holds exactly
+                // ONE external_hover override per surface, and this
+                // successful setter call just replaced it. Any OTHER event
+                // still armed in `pendingDiagnosticsRenderEvents` (an
+                // earlier successful setter call whose own terminal ring
+                // entry never arrived before this one superseded it, or an
+                // earlier one still pending its ack) represents an
+                // activation Ghostty has now discarded — its terminal ring
+                // entry will never be generated, so it must be treated as
+                // superseded-terminal now rather than left armed forever.
+                supersedePriorDiagnosticsDemand(keeping: event)
+            }
         }
         return token
     }
@@ -222,6 +238,19 @@ public final class ExternalHoverOwnerCoordinator: @unchecked Sendable {
         if shouldRelease {
             manageDiagnosticsRenderDemand(false)
         }
+    }
+
+    /// (C) diagnostics — review round2 B2: prunes every armed event OTHER
+    /// than `event` (the one whose setter call just succeeded) from
+    /// `pendingDiagnosticsRenderEvents`, without ever calling
+    /// `manageDiagnosticsRenderDemand` — `event` itself is always still in
+    /// the set (this coordinator's own `armDiagnosticsDemand` call for it
+    /// runs strictly before `setterCall`), so pruning can never make the
+    /// set empty here.
+    private func supersedePriorDiagnosticsDemand(keeping event: UInt64) {
+        diagnosticsLock.lock()
+        defer { diagnosticsLock.unlock() }
+        pendingDiagnosticsRenderEvents = pendingDiagnosticsRenderEvents.filter { $0 == event }
     }
 
     private func releaseAllDiagnosticsDemand() {

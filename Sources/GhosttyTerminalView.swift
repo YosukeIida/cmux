@@ -4013,23 +4013,6 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         }
     }
 
-    /// (C) ExternalHover diagnostics — retains/releases
-    /// `externalHoverDiagnosticsRenderDemand` exactly like
-    /// `setKeyboardCopyModeRenderedFrameTrackingActive` retains/releases
-    /// its own demand: idempotent retain (a second `true` while already
-    /// retained is a no-op), idempotent release.
-    private func setExternalHoverDiagnosticsRenderTrackingActive(_ active: Bool) {
-        if active {
-            if externalHoverDiagnosticsRenderDemandRelease == nil {
-                let retention = externalHoverDiagnosticsRenderDemand.retain()
-                externalHoverDiagnosticsRenderDemandRelease = { retention.release() }
-            }
-            return
-        }
-        externalHoverDiagnosticsRenderDemandRelease?()
-        externalHoverDiagnosticsRenderDemandRelease = nil
-    }
-
     var desiredFocus: Bool = false
     var suppressingReparentFocus: Bool = false
     var tabId: UUID?
@@ -4074,7 +4057,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         scheduler: { DispatchQueue.main.async(execute: $0) },
         project: { [weak self] entry in self?.applyExternalHoverProjection(entry) },
         manageDiagnosticsRenderDemand: { [weak self] active in
-            DispatchQueue.main.async { self?.setExternalHoverDiagnosticsRenderTrackingActive(active) }
+            self?.externalHoverDiagnosticsRenderDemandTracker.setActive(active)
         },
         logTransition: { [weak self] verdict in
             guard let self else { return }
@@ -4091,9 +4074,15 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         }
     )
     // (C) ExternalHover diagnostics — the "render 後" trigger's demand
-    // counter/retention. See `setExternalHoverDiagnosticsRenderTrackingActive`.
-    private let externalHoverDiagnosticsRenderDemand = RenderDemandCounter()
-    private var externalHoverDiagnosticsRenderDemandRelease: (() -> Void)?
+    // counter/retention. `manageDiagnosticsRenderDemand` above calls this
+    // directly (no `DispatchQueue.main.async` hop): unlike the
+    // keyboard-copy-mode analog below, this one is armed/released from
+    // `ExternalHoverOwnerCoordinator`, which is not necessarily running on
+    // the main actor (see that coordinator's `ManageDiagnosticsRenderDemand`
+    // typealias doc), so the toggle needs its own thread-safe home rather
+    // than a main-actor-confined var — see `RenderDemandActivationTracker`'s
+    // doc (review round2 B1).
+    private let externalHoverDiagnosticsRenderDemandTracker = RenderDemandActivationTracker()
     private var keyboardCopyModeConsumedKeyUps: Set<UInt16> = []
     private var imeConsumedKeyUps: Set<UInt16> = []
     private var keyboardCopyModeInputState = TerminalKeyboardCopyModeInputState()
@@ -4199,7 +4188,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             renderDemand: GhosttyApp.renderedFrameNotificationDemand,
             localRenderDemand: localRenderedFrameNotificationDemand,
             keyboardCopyModeCursorDemand: keyboardCopyModeRenderedFrameDemand,
-            externalHoverDiagnosticsDemand: externalHoverDiagnosticsRenderDemand,
+            externalHoverDiagnosticsDemand: externalHoverDiagnosticsRenderDemandTracker.counter,
             receiver: self
         )
         metalLayer.pixelFormat = .bgra8Unorm
@@ -8560,7 +8549,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     }
     deinit {
         keyboardCopyModeRenderedFrameDemandRelease?()
-        externalHoverDiagnosticsRenderDemandRelease?()
+        externalHoverDiagnosticsRenderDemandTracker.setActive(false)
         selectionAccessibilitySignal.finish()
         if titleUpdateSurfaceKey != nil {
             titleUpdateIngress.retireCurrentAttachment()
