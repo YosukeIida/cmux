@@ -963,6 +963,44 @@ public struct TerminalPathResolver: Sendable {
         let pieces: [SpanPiece]
     }
 
+    /// design-next-round-bundle-8810.md §3 — the single seam behind every
+    /// "does this boundary look like a hard-wrap continuation" judgment
+    /// the contiguous-span evaluator makes: final-spec §4.2's per-boundary
+    /// fullness guard, and ``mirrorSlashSeam(_:_:)``'s own upper-row-full
+    /// sub-check (§5.1) — never two separate copies of the same fact.
+    /// ``TextHeuristicWrapBoundaryOracle`` (strict physical edge, a
+    /// configurable tolerance) is the only implementation today; a future
+    /// pass can inject one that instead consumes Ghostty's native
+    /// `hardWrapBoundary` verdict (which has access to `row.wrap`/actual
+    /// cell data this text-only heuristic can only approximate) without
+    /// touching a single line of the span enumeration logic below —
+    /// exactly the reason this seam exists (design's own "同じ事実の
+    /// 二重の正本を作らない" rationale).
+    private protocol WrapBoundaryOracle {
+        /// - Parameters:
+        ///   - upperRow: The physical row immediately above the boundary.
+        ///   - lowerRow: The physical row immediately below the boundary
+        ///     — carried for a future native implementation that may
+        ///     need it; the current text heuristic only ever inspects
+        ///     `upperRow`.
+        ///   - columns: The physical grid's column count.
+        func isWrapContinuationBoundary(upperRow: String, lowerRow: String, columns: Int) -> Bool
+    }
+
+    /// The current, only ``WrapBoundaryOracle`` implementation: strict
+    /// physical right edge, with a configurable tolerance
+    /// (final-spec-scope-expansion-8810.md §1/§2.2) — byte-for-byte the
+    /// same judgment `evaluateContiguousSpans` made inline before this
+    /// seam existed.
+    private struct TextHeuristicWrapBoundaryOracle: WrapBoundaryOracle {
+        let fullnessTolerance: Int
+
+        func isWrapContinuationBoundary(upperRow: String, lowerRow: String, columns: Int) -> Bool {
+            guard let lastColumn = upperRow.lastNonWhitespaceColumn else { return false }
+            return lastColumn >= columns - 1 - fullnessTolerance
+        }
+    }
+
     /// final-spec §4 — enumerates every structurally-eligible contiguous
     /// row span (length 2...``maxWrappedRows``) containing
     /// `window.clickedIndex`, evaluates each independently, and adopts the
@@ -976,6 +1014,7 @@ public struct TerminalPathResolver: Sendable {
         geometry: TerminalWrapGeometry
     ) -> (candidate: TerminalWrappedPathResolution?, spanCount: Int) {
         let clickedIndex = window.clickedIndex
+        let oracle: any WrapBoundaryOracle = TextHeuristicWrapBoundaryOracle(fullnessTolerance: geometry.fullnessTolerance)
         var probeBudget = TerminalWrapProbeBudget()
         // final-spec §8 rule 2: the SAME raw fragment/candidate probed by
         // more than one span (e.g. the same `spanStart` fragment reused
@@ -995,8 +1034,9 @@ public struct TerminalPathResolver: Sendable {
         // してはいけません" note, which is exactly why this takes two rows
         // and never the seed/clicked index).
         func mirrorSlashSeam(upperRow: String, lowerRow: String) -> Bool {
-            guard let lastColumn = upperRow.lastNonWhitespaceColumn,
-                  lastColumn >= window.columns - 1 - geometry.fullnessTolerance else { return false }
+            guard oracle.isWrapContinuationBoundary(upperRow: upperRow, lowerRow: lowerRow, columns: window.columns) else {
+                return false
+            }
             return lowerRow.first == "/"
         }
 
@@ -1045,8 +1085,9 @@ public struct TerminalPathResolver: Sendable {
                 // final-spec §4.2 — fullness on every internal boundary.
                 var fullnessOK = true
                 for boundary in spanStart..<spanEnd {
-                    guard let lastColumn = window.rows[boundary].lastNonWhitespaceColumn,
-                          lastColumn >= window.columns - 1 - geometry.fullnessTolerance else {
+                    guard oracle.isWrapContinuationBoundary(
+                        upperRow: window.rows[boundary], lowerRow: window.rows[boundary + 1], columns: window.columns
+                    ) else {
                         fullnessOK = false
                         break
                     }
@@ -1094,6 +1135,22 @@ public struct TerminalPathResolver: Sendable {
                 // applies (a piece ending with `/` already contains `/`
                 // and would pass this trivially anyway, so this bypass
                 // only ever matters for `fragmentAloneExists` below).
+                //
+                // design-next-round-bundle-8810.md §2 (leading-piece
+                // requirement, confirmed correct and intentional) — a span
+                // whose leading piece (the first row's own fragment) isn't
+                // path-prefix-shaped never succeeds, REGARDLESS of row
+                // count: this is exactly what rejects a bare-relative
+                // multi-row split that wraps INSIDE the path's first
+                // segment (e.g. `verylongdirname` split as
+                // `verylongd`/`irname/file.md`) — a deliberate fail-closed
+                // against P0-2-style coincidental joins, not a gap. Only
+                // ``explicitTrailingSlashSeamBypass`` and `mirrorSlashSeam`
+                // bypass it, and each only under its own narrow condition
+                // above — relaxing this would need PROVENANCE that two
+                // rows are the same link (a terminal-provided semantic
+                // range/hyperlink identity), never a filesystem heuristic
+                // alone.
                 guard leadingBoundaryHasMirrorSeam || leadingBoundaryHasLegacySlashSeam
                     || leadingPiece.text.isWrappedPathPrefixShaped else { continue }
 
