@@ -53,22 +53,47 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
             guard let window = TerminalPhysicalRowWindow(rows: rows, clickedIndex: clickedIndex, columns: 3) else {
                 return nil
             }
-            guard let seed = resolver.wrappedPathSeed(in: rows[clickedIndex], column: 0, cwd: cwd) else {
+            // `columns: 3` passed through here too — row0's own click is
+            // the ONLY one that needs it (it's the only row-local hit in
+            // this fixture; row1/row2 reach `.noRowLocalHit` regardless
+            // and ignore this parameter, per `wrappedPathSeed`'s own doc)
+            // — required for `wrappedPathSeed` to reach
+            // `.rowLocalHitAwaitingMirrorSlashSeam` instead of returning
+            // `nil` outright at the row-local short-circuit.
+            guard let seed = resolver.wrappedPathSeed(in: rows[clickedIndex], column: 0, cwd: cwd, columns: 3) else {
                 return nil
             }
             return resolver.resolveWrappedCandidate(seed: seed, window: window, cwd: cwd, geometry: geometry)
         }
 
         // row0 click: `foo` row-locally resolves to the existing `cwd/foo`
-        // directory, so `wrappedPathSeed` returns `nil` outright — reaching
-        // `.rowLocalHitAwaitingMirrorSlashSeam` here requires the
-        // `wrappedPathSeed` change final-spec §12 gates on bug B's
-        // real-machine root-cause confirmation. Expected to stay `nil`
-        // (red) until that gate lifts; not a regression in this pass.
-        #expect(candidate(clickedIndex: 0) == nil)
+        // directory, AND reaches the strict right edge, so
+        // `wrappedPathSeed` now returns a PROVISIONAL
+        // `.rowLocalHitAwaitingMirrorSlashSeam` seed (final-spec §3.2)
+        // instead of `nil` — the evaluator's own mirror-seam-only gating
+        // on that disposition then reaches the SAME winning span `[0...2]`
+        // row1/row2 reach through the ordinary path, exactly as final-spec
+        // §3.3's fixture table requires: all three clicked rows converge
+        // on one identical result, not three independently-plausible ones.
+        let row0Candidate = candidate(clickedIndex: 0)
+        let row1Candidate = candidate(clickedIndex: 1)
+        let row2Candidate = candidate(clickedIndex: 2)
+        #expect(row0Candidate?.path == expectedCandidate)
+        #expect(row1Candidate?.path == expectedCandidate)
+        #expect(row2Candidate?.path == expectedCandidate)
 
-        #expect(candidate(clickedIndex: 1)?.path == expectedCandidate)
-        #expect(candidate(clickedIndex: 2)?.path == expectedCandidate)
+        // Not just the same PATH from each row — the same winning span
+        // `[0...2]` itself: every clicked row's own cell span must cover
+        // ALL THREE absolute rows (0, 1, 2) once translated by that
+        // click's own row offset, never a narrower span that happened to
+        // standardize to the same path by coincidence.
+        func absoluteRowOffsets(_ candidate: TerminalWrappedPathResolution?, clickedRow: Int) -> Set<Int>? {
+            guard case .available(let spans) = candidate?.cellSpans else { return nil }
+            return Set(spans.map { clickedRow + $0.rowOffsetFromClicked })
+        }
+        #expect(absoluteRowOffsets(row0Candidate, clickedRow: 0) == [0, 1, 2])
+        #expect(absoluteRowOffsets(row1Candidate, clickedRow: 1) == [0, 1, 2])
+        #expect(absoluteRowOffsets(row2Candidate, clickedRow: 2) == [0, 1, 2])
     }
 
     @Test("The 3-row mirror fixture requires a literal `/` prefix, a strict right edge, AND geometry")

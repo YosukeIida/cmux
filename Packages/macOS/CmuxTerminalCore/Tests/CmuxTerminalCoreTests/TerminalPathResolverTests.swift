@@ -926,6 +926,40 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         #expect(candidate.path == mdFile)
         #expect(candidate.cellSpans == .unavailableNonASCIIRow)
     }
+
+    // final-spec §3.2 rule 2 — `.rowLocalHitAwaitingMirrorSlashSeam`
+    // must NEVER fall back to an ordinary cross-row search just because
+    // the clicked token's own leading piece happens to be path-prefix-
+    // shaped: row0 ("a/foo") is a row-local hit reaching the strict
+    // right edge, `cwd/a/foo` exists (making it a row-local hit at all),
+    // AND the coincidentally-joined candidate `cwd/a/fooaRest` ALSO
+    // exists — but row1 ("aRest") doesn't start with `/`, so the
+    // boundary immediately after the clicked row never satisfies
+    // `mirrorSlashSeam`. Without rule 2's gating, the ordinary evaluator
+    // would happily adopt this span (the leading piece "a/foo" already
+    // contains `/`, satisfying `leadingPieceNotPathPrefixShaped` on its
+    // own) — exactly the filesystem-coincidence override final-spec
+    // §3.1/§3.2 exist to forbid for a row-local hit.
+    @Test func rowLocalHitAwaitingMirrorSlashSeamNeverAdoptsAnOrdinaryCoincidentalJoin() throws {
+        let cwd = "/tmp"
+        let rows = ["a/foo", "aRest"]
+        let parentDirectory = "/tmp/a/foo"
+        let coincidentalJoin = "/tmp/a/fooaRest"
+        let resolver = TerminalPathResolver(fileExists: existsIn([parentDirectory, coincidentalJoin]))
+        let geometry = TerminalWrapGeometry(fullnessTolerance: 0)
+
+        // columns: 5 — "a/foo" (5 chars) must reach the strict right
+        // edge for `wrappedPathSeed` to reach the disposition at all.
+        let seed = try #require(resolver.wrappedPathSeed(in: rows[0], column: 0, cwd: cwd, columns: 5))
+        let window = try #require(TerminalPhysicalRowWindow(rows: rows, clickedIndex: 0, columns: 5))
+        #expect(resolver.resolveWrappedCandidate(seed: seed, window: window, cwd: cwd, geometry: geometry) == nil)
+
+        // The legacy 2-row overload must independently reject this too
+        // (evaluateWrappedCandidate's own disposition guard) — it has no
+        // `columns` to evaluate `mirrorSlashSeam` at all, so it can never
+        // legitimately satisfy rule 2, regardless of what `nextRow` is.
+        #expect(resolver.resolveWrappedCandidate(seed: seed, previousRow: nil, nextRow: rows[1], cwd: cwd) == nil)
+    }
 }
 
 // review-slash-boundary-and-codex-comparison.md's 10 required regression
