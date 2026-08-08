@@ -149,7 +149,15 @@ public struct TerminalPhysicalRowsSnapshot: Sendable, Equatable {
 struct TerminalWrapProbeBudget {
     static let maxProbes = 15
 
-    private var remaining: Int = TerminalWrapProbeBudget.maxProbes
+    private var remaining: Int
+
+    /// - Parameter maxProbes: review R2-B2 — test-only override so a
+    ///   fixture can deterministically exhaust a SMALL budget instead of
+    ///   needing to spend the full real 15-probe cap; production always
+    ///   uses the default (``Self/maxProbes``).
+    init(maxProbes: Int = TerminalWrapProbeBudget.maxProbes) {
+        remaining = maxProbes
+    }
 
     /// Consumes one probe if budget remains.
     /// - Returns: `true` if a probe may proceed (and one unit of budget

@@ -49,7 +49,7 @@ public enum TerminalWrappedCandidateDirectionOutcome: Sendable, Equatable {
 /// (``TerminalPathResolver/resolveWrappedCandidate(seed:rows:clickedIndex:columns:cwd:purpose:)``)
 /// inspects this directly, to decide whether its own narrow, click-only
 /// text-only fallback may even be attempted.
-public enum TerminalWrappedResolutionOutcome: Sendable, Equatable {
+enum TerminalWrappedResolutionOutcome: Sendable, Equatable {
     case resolved(TerminalWrappedPathResolution)
     /// The evaluator judged at least one structurally-eligible span and
     /// said no (or rejected the click outright, e.g. a row-local
@@ -74,7 +74,7 @@ public enum TerminalWrappedResolutionOutcome: Sendable, Equatable {
 /// vocabulary. **None of these are ever grounds for falling back to a
 /// looser resolution path** (design-decision-b1-fallback-policy.md rule
 /// 1's "rejected" bucket).
-public enum TerminalWrappedRejectionReason: Sendable, Equatable {
+enum TerminalWrappedRejectionReason: Sendable, Equatable {
     /// A boundary the span needed doesn't reach the strict physical right
     /// edge (final-spec §4.2) — the load-bearing guard B1 exists to
     /// protect.
@@ -108,7 +108,7 @@ public enum TerminalWrappedRejectionReason: Sendable, Equatable {
 }
 
 /// design-decision-b1-fallback-policy.md rule 1's "評価不能" bucket.
-public enum TerminalWrappedNotEvaluableReason: Sendable, Equatable {
+enum TerminalWrappedNotEvaluableReason: Sendable, Equatable {
     /// A row the search needed is non-ASCII, so terminal-cell columns for
     /// it can't be computed at all — the same reason every ASCII guard in
     /// `String+TerminalPathTokens.swift` exists. No fullness, shape, or
@@ -815,6 +815,45 @@ public struct TerminalPathResolver: Sendable {
         cwd: String,
         purpose: TerminalWrappedResolutionPurpose
     ) -> TerminalWrappedPathResolution? {
+        resolveWrappedCandidateSharedEntry(
+            seed: seed, rows: rows, clickedIndex: clickedIndex, columns: columns, cwd: cwd, purpose: purpose,
+            probeBudget: TerminalWrapProbeBudget()
+        )
+    }
+
+    /// review R2-B2 — test-only probe-budget-override entry, reachable
+    /// only via `@testable import`: lets a fixture deterministically
+    /// exhaust a SMALL injected budget on the way to what would
+    /// otherwise be the winning candidate, instead of needing to
+    /// contort a real-shaped fixture into spending the full 15-probe
+    /// cap. Delegates to the exact same
+    /// ``resolveWrappedCandidateSharedEntry(seed:rows:clickedIndex:columns:cwd:purpose:probeBudget:)``
+    /// production's `purpose`-required overload above calls — never a
+    /// parallel reimplementation.
+    func resolveWrappedCandidateForTesting(
+        seed: TerminalWrappedPathSeed,
+        rows: [String],
+        clickedIndex: Int,
+        columns: Int,
+        cwd: String,
+        purpose: TerminalWrappedResolutionPurpose,
+        maxProbes: Int
+    ) -> TerminalWrappedPathResolution? {
+        resolveWrappedCandidateSharedEntry(
+            seed: seed, rows: rows, clickedIndex: clickedIndex, columns: columns, cwd: cwd, purpose: purpose,
+            probeBudget: TerminalWrapProbeBudget(maxProbes: maxProbes)
+        )
+    }
+
+    private func resolveWrappedCandidateSharedEntry(
+        seed: TerminalWrappedPathSeed,
+        rows: [String],
+        clickedIndex: Int,
+        columns: Int,
+        cwd: String,
+        purpose: TerminalWrappedResolutionPurpose,
+        probeBudget: TerminalWrapProbeBudget
+    ) -> TerminalWrappedPathResolution? {
         guard rows.indices.contains(clickedIndex) else { return nil }
 
         let windowStart = max(0, clickedIndex - (Self.maxWrappedRows - 1))
@@ -829,7 +868,7 @@ public struct TerminalPathResolver: Sendable {
             return nil
         }
 
-        switch evaluateContiguousSpans(seed: seed, window: window, cwd: cwd, geometry: geometry) {
+        switch evaluateContiguousSpans(seed: seed, window: window, cwd: cwd, geometry: geometry, probeBudget: probeBudget) {
         case .resolved(let resolution):
             return resolution
         case .rejected:
@@ -878,6 +917,14 @@ public struct TerminalPathResolver: Sendable {
     ///   non-ASCII clicked row at all) but is re-checked here anyway, so
     ///   this function's own safety never depends on that invariant
     ///   silently holding elsewhere.
+    /// - review R2-B1/rule 2 condition 6 — every row in `window` OTHER
+    ///   than `previousRow` must be ASCII, checked explicitly. Without
+    ///   this, a non-ASCII `.next` row would independently fail its OWN
+    ///   direction (`resolveSingleDirection` never text-only-falls-back
+    ///   for `.next`), which looks identical to ".next simply wasn't
+    ///   there" from `evaluation.outcomes[.next]`'s perspective alone —
+    ///   masking that the window contains MORE non-ASCII content than
+    ///   just the one row rule 2 licenses this exception for.
     /// - **The load-bearing check**: the result must carry
     ///   `cellSpans == .unavailableNonASCIIRow` (rule 3). This can only be
     ///   true when `resolveSingleDirection` ACTUALLY took the text-only
@@ -896,8 +943,14 @@ public struct TerminalPathResolver: Sendable {
         cwd: String
     ) -> TerminalWrappedPathResolution? {
         let clickedIndex = window.clickedIndex
-        guard window.rows[clickedIndex].unicodeScalars.allSatisfy(\.isASCII) else { return nil }
         guard clickedIndex > 0 else { return nil }
+        // review R2-B1/rule 2 condition 6 — non-ASCII must be CONFINED to
+        // `previousRow`: every other row in the window (the clicked row
+        // itself, `.next`, and any row further out the window happens to
+        // carry) must be ASCII. Subsumes the old clicked-row-only check.
+        for index in window.rows.indices where index != clickedIndex - 1 {
+            guard window.rows[index].unicodeScalars.allSatisfy(\.isASCII) else { return nil }
+        }
 
         let previousRow = window.rows[clickedIndex - 1]
         let nextRow = clickedIndex + 1 < window.rows.count ? window.rows[clickedIndex + 1] : nil
@@ -1371,15 +1424,20 @@ public struct TerminalPathResolver: Sendable {
     /// genuinely-non-ASCII adjacent row elsewhere in the same search)
     /// can never itself admit an unsafe fallback — see that function's
     /// own doc for why.
+    /// - Parameter probeBudget: Defaults to the real 15-probe cap;
+    ///   review R2-B2 — a test-only smaller override lets a fixture
+    ///   deterministically exhaust the budget without needing to spend
+    ///   the full real cap.
     private func evaluateContiguousSpans(
         seed: TerminalWrappedPathSeed,
         window: TerminalPhysicalRowWindow,
         cwd: String,
-        geometry: TerminalWrapGeometry
+        geometry: TerminalWrapGeometry,
+        probeBudget: TerminalWrapProbeBudget = TerminalWrapProbeBudget()
     ) -> TerminalWrappedResolutionOutcome {
         let clickedIndex = window.clickedIndex
         let oracle: any WrapBoundaryOracle = TextHeuristicWrapBoundaryOracle(fullnessTolerance: geometry.fullnessTolerance)
-        var probeBudget = TerminalWrapProbeBudget()
+        var probeBudget = probeBudget
         // final-spec §8 rule 2: the SAME raw fragment/candidate probed by
         // more than one span (e.g. the same `spanStart` fragment reused
         // across several `spanEnd` choices) is only ever probed once.

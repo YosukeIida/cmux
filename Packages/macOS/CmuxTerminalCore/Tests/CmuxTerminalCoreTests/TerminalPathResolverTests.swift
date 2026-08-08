@@ -1877,6 +1877,42 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         #expect(candidate == nil)
     }
 
+    // review R2-B1/design-decision-b1-fallback-policy.md rule 2
+    // condition 6 — non-ASCII must be CONFINED to the previous row.
+    // `row32` here is a DIFFERENT non-ASCII row (not the original bug-B
+    // fixture's ASCII `row32`) with no candidate registered for it at
+    // all — `.next` independently fails (a non-ASCII row's guarded
+    // extractor returns nil, same as if it had no fragment), which
+    // looks identical, from `evaluation.outcomes[.next]` alone, to
+    // "there simply wasn't a `.next` candidate." Without the explicit
+    // "every non-previous row is ASCII" guard, the narrow fallback would
+    // still accept the `.previous`-only success here — exactly the
+    // regression review caught.
+    @Test func nonASCIINextRowAlongsideANonASCIIPreviousRowNeverFallsBack() throws {
+        let cwd = "/tmp/bugB"
+        let row30 = "\u{25CF} research/docs/notes/2026-07-31_key_cost_volume_price_and_probab"
+        let row31 = "  ility_floor.md"
+        let row32 = "\u{25CF} unrelated"
+        let mdFile = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
+        // Only the previous+clicked join is registered — `row32` names
+        // no candidate anywhere, unlike the original bug-B fixture whose
+        // ASCII `row32` had its own `.next`-direction candidate.
+        let resolver = TerminalPathResolver(fileExists: existsIn([mdFile]))
+        let rows = [row30, row31, row32]
+
+        let seed = try #require(resolver.wrappedPathSeed(in: row31, column: 12, cwd: cwd, columns: 65))
+        #expect(
+            resolver.resolveWrappedCandidate(
+                seed: seed, rows: rows, clickedIndex: 1, columns: 65, cwd: cwd, purpose: .click
+            ) == nil
+        )
+        #expect(
+            resolver.resolveWrappedCandidate(
+                seed: seed, rows: rows, clickedIndex: 1, columns: 65, cwd: cwd, purpose: .hover
+            ) == nil
+        )
+    }
+
     // The 3-row mirror fixture, clicked from row0: the geometry-aware
     // evaluator DOES resolve this (once `wrappedPathSeed` reaches the
     // row0 disposition), so this entry point must return that result
@@ -1970,30 +2006,78 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
     }
 
-    // design-decision-b1-fallback-policy.md rule 1 — required test 7: an
-    // all-ASCII, multi-row fixture where NOTHING on disk exists exhausts
-    // the evaluator's probe budget without ever succeeding — this must
-    // still never fall back to the legacy overload for either purpose.
+    // review R2-B2/design-decision-b1-fallback-policy.md rule 1 —
+    // required test 7: an all-ASCII, multi-row fixture where the REAL
+    // winning candidate exists on disk, but a small INJECTED probe
+    // budget (`resolveWrappedCandidateForTesting`'s `maxProbes`, review
+    // R2-B2's test-only seam) is exhausted by two earlier, genuinely-
+    // nonexistent candidates before the search ever reaches it — the
+    // evaluator must never fall back to the legacy overload for either
+    // purpose in that case, and the recorder confirms the winning
+    // candidate's own `fileExists` call never happened at all (not that
+    // it happened and returned false).
+    //
+    // `re/sea.x` (unlike the plain `re/sea` used elsewhere) carries its
+    // own `.` so every prefix join from `spanStart == 0` is
+    // `isWrappedPathCandidateShaped`-eligible regardless of how far the
+    // span extends — the ORIGINAL fixture's shorter joins failed that
+    // shape guard before ever calling `probe`, which is exactly why it
+    // never spent more than a handful of probes.
     @Test func probeBudgetExhaustionNeverFallsBackForEitherPurpose() throws {
         let cwd = "/tmp/case7"
-        // Same shape as `TerminalWrapGeometryTests`'
-        // `fourRowResolveStaysWithinTheProbeBudget` fixture, but with NO
-        // existing paths at all — every span the evaluator considers
-        // fails on candidate existence, exhausting the fixed 15-probe
-        // budget on a center click before the search can even conclude.
-        let rows = ["re/sea", "rch/do", "cs/rep", "ort.md"]
-        let resolver = TerminalPathResolver(fileExists: existsIn([]))
+        let rows = ["re/sea.x", "rch/do", "cs/rep", "ort.md"]
+        let realWinningCandidate = cwd + "/re/sea.xrch/docs/report.md"
 
-        let seed = try #require(resolver.wrappedPathSeed(in: rows[1], column: 0, cwd: cwd))
+        final class ProbeRecorder: @unchecked Sendable {
+            private(set) var probedPaths: [String] = []
+            private let existingPaths: Set<String>
+            init(existingPaths: Set<String>) { self.existingPaths = existingPaths }
+            func fileExists(_ path: String) -> Bool {
+                probedPaths.append(path)
+                return existingPaths.contains((path as NSString).standardizingPath)
+            }
+        }
+        // Seed built through a separate, non-recording resolver — its
+        // own row-local probe must never count against this budget.
+        let seedResolver = TerminalPathResolver(fileExists: existsIn([]))
+        let seed = try #require(seedResolver.wrappedPathSeed(in: rows[1], column: 0, cwd: cwd))
+
+        let maxProbes = 2
+
+        let clickRecorder = ProbeRecorder(existingPaths: [realWinningCandidate])
+        let clickResolver = TerminalPathResolver(fileExists: clickRecorder.fileExists)
         #expect(
-            resolver.resolveWrappedCandidate(
-                seed: seed, rows: rows, clickedIndex: 1, columns: 6, cwd: cwd, purpose: .click
+            clickResolver.resolveWrappedCandidateForTesting(
+                seed: seed, rows: rows, clickedIndex: 1, columns: 6, cwd: cwd, purpose: .click, maxProbes: maxProbes
             ) == nil
         )
+        // The injected budget was spent EXACTLY (not under, not over) —
+        // confirming the search genuinely ran out, rather than finding
+        // its own nil answer within a budget that happened not to bind.
+        #expect(clickRecorder.probedPaths.count == maxProbes)
+        // The strongest assertion: the real winning candidate's own
+        // `fileExists` call is simply absent — exhaustion denied it
+        // before the probe could even run, not after a false result.
+        #expect(!clickRecorder.probedPaths.contains(realWinningCandidate))
+
+        let hoverRecorder = ProbeRecorder(existingPaths: [realWinningCandidate])
+        let hoverResolver = TerminalPathResolver(fileExists: hoverRecorder.fileExists)
         #expect(
-            resolver.resolveWrappedCandidate(
-                seed: seed, rows: rows, clickedIndex: 1, columns: 6, cwd: cwd, purpose: .hover
+            hoverResolver.resolveWrappedCandidateForTesting(
+                seed: seed, rows: rows, clickedIndex: 1, columns: 6, cwd: cwd, purpose: .hover, maxProbes: maxProbes
             ) == nil
+        )
+        #expect(hoverRecorder.probedPaths.count == maxProbes)
+
+        // Sanity: with the REAL 15-probe budget (production's default,
+        // no override), this exact fixture resolves normally — proving
+        // the `nil` above is caused by the injected small budget, not by
+        // some other property of the fixture.
+        let sanityResolver = TerminalPathResolver(fileExists: existsIn([realWinningCandidate]))
+        #expect(
+            sanityResolver.resolveWrappedCandidate(
+                seed: seed, rows: rows, clickedIndex: 1, columns: 6, cwd: cwd, purpose: .click
+            )?.path == realWinningCandidate
         )
     }
 }
