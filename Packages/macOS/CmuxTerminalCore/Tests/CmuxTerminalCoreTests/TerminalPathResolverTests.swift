@@ -1737,3 +1737,74 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         #expect(previousDiagnostic.candidateExists == nil)
     }
 }
+
+// cmux-shared-behavior policy — the shared `resolveWrappedCandidate(seed:
+// rows:clickedIndex:columns:cwd:)` entry point both the click and hover
+// production call sites now go through, instead of each choosing its own
+// overload independently.
+@Suite struct TerminalSharedResolutionEntryPointTests {
+    // The bug-B bullet-prefixed fixture: the geometry-aware evaluator
+    // finds nothing (row30 is non-ASCII, so its guarded extraction fails
+    // and the evaluator never falls back to text-only), so this entry
+    // point must fall through to the legacy overload, which DOES resolve
+    // it via `String.trailingContinuationFragmentText()`.
+    @Test func fallsBackToTheLegacyOverloadForTheBugBTextOnlyFixture() throws {
+        let cwd = "/tmp/bugB"
+        let row30 = "\u{25CF} research/docs/notes/2026-07-31_key_cost_volume_price_and_probab"
+        let row31 = "  ility_floor.md"
+        let row32 = "  research/docs/notes/2026-07-31_scaffold_kl_foundations_and_meas"
+        let mdFile = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
+        let htmlFile = cwd + "/research/docs/notes/2026-07-31_scaffold_kl_foundations_and_measurement_limits.html"
+        let resolver = TerminalPathResolver(fileExists: existsIn([mdFile, htmlFile]))
+        let rows = [row30, row31, row32]
+
+        let seed = try #require(resolver.wrappedPathSeed(in: row31, column: 12, cwd: cwd, columns: 65))
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, rows: rows, clickedIndex: 1, columns: 65, cwd: cwd)
+        )
+        #expect(candidate.path == mdFile)
+        #expect(candidate.cellSpans == .unavailableNonASCIIRow)
+    }
+
+    // The 3-row mirror fixture, clicked from row0: the geometry-aware
+    // evaluator DOES resolve this (once `wrappedPathSeed` reaches the
+    // row0 disposition), so this entry point must return that result
+    // directly, without ever reaching the legacy fallback.
+    @Test func resolvesThroughTheGeometryAwareEvaluatorForTheMirrorFixture() throws {
+        let cwd = "/tmp"
+        let rows = ["foo", "/bar/", "baz.md"]
+        let expectedCandidate = "/tmp/foo/bar/baz.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn(["/tmp/foo", expectedCandidate]))
+
+        let seed = try #require(resolver.wrappedPathSeed(in: rows[0], column: 0, cwd: cwd, columns: 3))
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, rows: rows, clickedIndex: 0, columns: 3, cwd: cwd)
+        )
+        #expect(candidate.path == expectedCandidate)
+    }
+
+    // A caller (click) may hand this a window far larger than the
+    // evaluator needs (e.g. its whole viewport capture) — this must
+    // slice down to the shared ±3-row policy itself rather than reject
+    // it or hand `TerminalPhysicalRowWindow` more than its own
+    // `maxSnapshotRows` (7) cap allows.
+    @Test func slicesAnOversizedRowsArrayDownToTheSharedWindowPolicy() throws {
+        let cwd = "/tmp"
+        let previousRow = "/Users/dev/project/research/docs/"
+        let clickedRow = "notes/report.md"
+        let joinedFile = previousRow + clickedRow
+        let resolver = TerminalPathResolver(fileExists: existsIn([previousRow, joinedFile]))
+
+        // 12 rows total (far past `maxSnapshotRows`), clicked row at
+        // index 6 — the real previous/next rows sit right next to it.
+        var rows = (0..<12).map { "padding\($0)" }
+        rows[5] = previousRow
+        rows[6] = clickedRow
+
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, rows: rows, clickedIndex: 6, columns: previousRow.count, cwd: cwd)
+        )
+        #expect(candidate.path == joinedFile)
+    }
+}

@@ -648,6 +648,67 @@ public struct TerminalPathResolver: Sendable {
         return evaluateContiguousSpans(seed: seed, window: window, cwd: cwd, geometry: geometry).candidate
     }
 
+    /// cmux-shared-behavior policy — the ONE resolution path both click
+    /// (`GhosttyTerminalView.prepareCommandClickContext`) and hover
+    /// (`ExternalHoverWorkService.resolveFully`) call once they already
+    /// have a seed: tries the geometry-aware, multi-row evaluator first
+    /// (final-spec-scope-expansion-8810.md §4-§8, `fullnessTolerance = 0`
+    /// per design-gate-release-bugB.md §3), falling back to the legacy
+    /// 2-row overload only when that finds nothing. The fallback is
+    /// strictly additive — it can only surface a candidate the new
+    /// evaluator missed, never override one it found — and is also the
+    /// ONLY place ``String/trailingContinuationFragmentText()``'s
+    /// click-only, column-less fallback (design-next-round-bundle-8810.md
+    /// §1) can activate, since `evaluateContiguousSpans` never uses it.
+    ///
+    /// `rows`/`clickedIndex` may be a LARGER window than the evaluator
+    /// needs (e.g. a caller's whole viewport capture) — this slices down
+    /// to the shared `clickedIndex ± (maxWrappedRows - 1)` policy (7 rows
+    /// total, matching ``TerminalPhysicalRowWindow/maxSnapshotRows``)
+    /// itself, so click and hover produce byte-for-byte the same window
+    /// shape regardless of how many rows each one happened to read —
+    /// final-spec §13's row0/row1/row2 parity requirement holds at the
+    /// SYSTEM level, not just between two calls already given identical
+    /// windows.
+    ///
+    /// - Parameters:
+    ///   - seed: The seed returned by
+    ///     ``wrappedPathSeed(in:column:cwd:columns:)``, tokenized from
+    ///     `rows[clickedIndex]`.
+    ///   - rows: Physical rows, top to bottom, containing at least
+    ///     `clickedIndex`.
+    ///   - clickedIndex: The clicked row's position within `rows`.
+    ///   - columns: The physical grid's column count — the SAME value
+    ///     passed to `wrappedPathSeed(in:column:cwd:columns:)` for this
+    ///     seed.
+    ///   - cwd: The surface's working directory.
+    /// - Returns: The resolved candidate, or `nil` when neither the
+    ///   multi-row evaluator nor the legacy fallback finds one.
+    public func resolveWrappedCandidate(
+        seed: TerminalWrappedPathSeed,
+        rows: [String],
+        clickedIndex: Int,
+        columns: Int,
+        cwd: String
+    ) -> TerminalWrappedPathResolution? {
+        guard rows.indices.contains(clickedIndex) else { return nil }
+
+        let windowStart = max(0, clickedIndex - (Self.maxWrappedRows - 1))
+        let windowEnd = min(rows.count - 1, clickedIndex + (Self.maxWrappedRows - 1))
+        let slicedRows = Array(rows[windowStart...windowEnd])
+        let slicedClickedIndex = clickedIndex - windowStart
+
+        if let geometry = TerminalWrapGeometry(fullnessTolerance: 0),
+           let window = TerminalPhysicalRowWindow(rows: slicedRows, clickedIndex: slicedClickedIndex, columns: columns),
+           let resolved = resolveWrappedCandidate(seed: seed, window: window, cwd: cwd, geometry: geometry) {
+            return resolved
+        }
+
+        let previousRow = clickedIndex > 0 ? rows[clickedIndex - 1] : nil
+        let nextRow = clickedIndex + 1 < rows.count ? rows[clickedIndex + 1] : nil
+        return resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd)
+    }
+
     /// Runs the same independent-per-direction resolution as
     /// ``resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)`` but
     /// returns *why* each named direction succeeded or failed, instead of
