@@ -1,6 +1,11 @@
 import Foundation
 import Testing
-import CmuxTerminalCore
+// design-decision-b1-fallback-policy.md rule 6 — the legacy 2-row
+// `resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)` overload is
+// `internal`, not `public` (no cross-module production caller may reach
+// it directly); this file's white-box fixtures exercise it anyway, so
+// this needs `@testable`.
+@testable import CmuxTerminalCore
 
 // Two `.unavailableNonASCIIRow` values compare `==` to each other, so a
 // bare `cellSpans == cellSpans` equality check can't tell "both sides
@@ -1739,16 +1744,18 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
 }
 
 // cmux-shared-behavior policy — the shared `resolveWrappedCandidate(seed:
-// rows:clickedIndex:columns:cwd:)` entry point both the click and hover
-// production call sites now go through, instead of each choosing its own
-// overload independently.
+// rows:clickedIndex:columns:cwd:purpose:)` entry point both the click and
+// hover production call sites now go through, instead of each choosing
+// its own overload independently.
 @Suite struct TerminalSharedResolutionEntryPointTests {
-    // The bug-B bullet-prefixed fixture: the geometry-aware evaluator
-    // finds nothing (row30 is non-ASCII, so its guarded extraction fails
-    // and the evaluator never falls back to text-only), so this entry
-    // point must fall through to the legacy overload, which DOES resolve
-    // it via `String.trailingContinuationFragmentText()`.
-    @Test func fallsBackToTheLegacyOverloadForTheBugBTextOnlyFixture() throws {
+    // design-decision-b1-fallback-policy.md rule 2 — bug B's non-ASCII
+    // `.previous` row IS the narrow, click-only fallback exception: the
+    // geometry-aware evaluator can't judge it at all (row30 is
+    // non-ASCII), and every one of rule 2's other conditions holds (a
+    // 2-row `.previous`-only join, ASCII clicked row), so `purpose:
+    // .click` reaches `resolveTextOnlyPreviousFallback` and resolves it —
+    // required test 2 from design-decision-b1-fallback-policy.md.
+    @Test func clickResolvesTheBugBTextOnlyFixtureViaTheNarrowFallback() throws {
         let cwd = "/tmp/bugB"
         let row30 = "\u{25CF} research/docs/notes/2026-07-31_key_cost_volume_price_and_probab"
         let row31 = "  ility_floor.md"
@@ -1760,10 +1767,114 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
 
         let seed = try #require(resolver.wrappedPathSeed(in: row31, column: 12, cwd: cwd, columns: 65))
         let candidate = try #require(
-            resolver.resolveWrappedCandidate(seed: seed, rows: rows, clickedIndex: 1, columns: 65, cwd: cwd)
+            resolver.resolveWrappedCandidate(
+                seed: seed, rows: rows, clickedIndex: 1, columns: 65, cwd: cwd, purpose: .click
+            )
         )
         #expect(candidate.path == mdFile)
         #expect(candidate.cellSpans == .unavailableNonASCIIRow)
+    }
+
+    // design-decision-b1-fallback-policy.md rule 2 condition 2 — required
+    // test 3: hover can NEVER reach the fallback, even for the identical
+    // fixture click just resolved above.
+    @Test func hoverNeverResolvesTheBugBTextOnlyFixtureEvenThoughClickDoes() throws {
+        let cwd = "/tmp/bugB"
+        let row30 = "\u{25CF} research/docs/notes/2026-07-31_key_cost_volume_price_and_probab"
+        let row31 = "  ility_floor.md"
+        let row32 = "  research/docs/notes/2026-07-31_scaffold_kl_foundations_and_meas"
+        let mdFile = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
+        let htmlFile = cwd + "/research/docs/notes/2026-07-31_scaffold_kl_foundations_and_measurement_limits.html"
+        let resolver = TerminalPathResolver(fileExists: existsIn([mdFile, htmlFile]))
+        let rows = [row30, row31, row32]
+
+        let seed = try #require(resolver.wrappedPathSeed(in: row31, column: 12, cwd: cwd, columns: 65))
+        let candidate = resolver.resolveWrappedCandidate(
+            seed: seed, rows: rows, clickedIndex: 1, columns: 65, cwd: cwd, purpose: .hover
+        )
+        #expect(candidate == nil)
+    }
+
+    // design-decision-b1-fallback-policy.md rule 5/B1's own regression —
+    // required test 1, THE most load-bearing test in this whole set: a
+    // fullness-rejected, ALL-ASCII 2-row pair whose joined candidate
+    // exists on disk must NEVER open, through EITHER purpose, even though
+    // the (now internal) legacy overload alone would happily resolve it.
+    // Without this test, B1 could regress silently and nobody would
+    // notice until a coincidental adjacent-text match opened the wrong
+    // file in production.
+    @Test func fullnessRejectedAllASCIICandidateNeverFallsBackForEitherPurpose() throws {
+        let cwd = "/tmp"
+        let clickedRow = "short"
+        let nextRow = "tail.md"
+        let coincidental = "/tmp/shorttail.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([coincidental]))
+        let rows = [clickedRow, nextRow]
+
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+        // A wide grid (80 columns) makes `short`'s 5 characters nowhere
+        // near the physical edge — the fullness guard rejects this
+        // outright; the legacy 2-row overload alone (no fullness concept
+        // at all) would still resolve it, which is exactly the bug B1
+        // fixed.
+        #expect(
+            resolver.resolveWrappedCandidate(
+                seed: seed, rows: rows, clickedIndex: 0, columns: 80, cwd: cwd, purpose: .click
+            ) == nil
+        )
+        #expect(
+            resolver.resolveWrappedCandidate(
+                seed: seed, rows: rows, clickedIndex: 0, columns: 80, cwd: cwd, purpose: .hover
+            ) == nil
+        )
+    }
+
+    // design-decision-b1-fallback-policy.md rule 2 condition 4 — required
+    // test 4: even where a real 3-row-spanning file DOES exist, the
+    // narrow fallback can only ever attempt an immediate 2-row join
+    // (structurally — it calls the legacy 2-row evaluator, never
+    // anything wider), so it must return `nil` here rather than somehow
+    // reaching past the non-ASCII adjacent row to the real answer.
+    @Test func nonASCIIPreviousRowNeedingAThreeRowSpanNeverFallsBackToATwoRowJoin() throws {
+        let cwd = "/tmp/case4"
+        let rowFar = "docs/"
+        let rowNear = "\u{25CF} deep/tail"
+        let rowClicked = "report.md"
+        // The REAL file exists only at the full 3-row join — genuinely
+        // unreachable by this click today (a known, accepted gap per
+        // design-decision-b1-fallback-policy.md's closing note: retired
+        // once native boundary provenance lands). What matters here is
+        // that the coincidental 2-row-only join (`rowNear`'s own trailing
+        // fragment + the clicked token) is NOT registered as existing.
+        let realThreeRowFile = cwd + "/docs/deep/tailreport.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([realThreeRowFile]))
+        let rows = [rowFar, rowNear, rowClicked]
+
+        let seed = try #require(resolver.wrappedPathSeed(in: rowClicked, column: 0, cwd: cwd))
+        let candidate = resolver.resolveWrappedCandidate(
+            seed: seed, rows: rows, clickedIndex: 2, columns: 5, cwd: cwd, purpose: .click
+        )
+        #expect(candidate == nil)
+    }
+
+    // design-decision-b1-fallback-policy.md rule 2 condition 3 (via
+    // resolveSingleDirection's own `.next`-never-text-only rule) —
+    // required test 8: an absolute, `.next`-only token whose continuation
+    // row is non-ASCII must never fall back, since the winning direction
+    // would have to be `.next`, which the narrow fallback never accepts.
+    @Test func nextDirectionNonASCIIContinuationRowNeverFallsBack() throws {
+        let cwd = "/tmp/case8"
+        let clickedRow = "/research/"
+        let nextRow = "\u{25CF} docs/report.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([cwd + "/research/docs/report.md"]))
+        let rows = [clickedRow, nextRow]
+
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+        #expect(seed.directions == [.next])
+        let candidate = resolver.resolveWrappedCandidate(
+            seed: seed, rows: rows, clickedIndex: 0, columns: 80, cwd: cwd, purpose: .click
+        )
+        #expect(candidate == nil)
     }
 
     // The 3-row mirror fixture, clicked from row0: the geometry-aware
@@ -1778,7 +1889,9 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
 
         let seed = try #require(resolver.wrappedPathSeed(in: rows[0], column: 0, cwd: cwd, columns: 3))
         let candidate = try #require(
-            resolver.resolveWrappedCandidate(seed: seed, rows: rows, clickedIndex: 0, columns: 3, cwd: cwd)
+            resolver.resolveWrappedCandidate(
+                seed: seed, rows: rows, clickedIndex: 0, columns: 3, cwd: cwd, purpose: .click
+            )
         )
         #expect(candidate.path == expectedCandidate)
     }
@@ -1803,8 +1916,84 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
 
         let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
         let candidate = try #require(
-            resolver.resolveWrappedCandidate(seed: seed, rows: rows, clickedIndex: 6, columns: previousRow.count, cwd: cwd)
+            resolver.resolveWrappedCandidate(
+                seed: seed, rows: rows, clickedIndex: 6, columns: previousRow.count, cwd: cwd, purpose: .click
+            )
         )
         #expect(candidate.path == joinedFile)
+    }
+
+    // design-decision-b1-fallback-policy.md rule 2 condition 5 — required
+    // test 5: a non-ASCII CLICKED row never even produces a seed at all
+    // (`wrapContinuationToken`'s own ASCII guard, `String+TerminalPathTokens.
+    // swift`), so there is nothing to hand this entry point in the first
+    // place — pinning that this invariant (clicked row ASCII) continues
+    // to hold upstream of the whole shared-entry/fallback pipeline.
+    @Test func nonASCIIClickedRowNeverProducesASeedAtAll() {
+        let cwd = "/tmp/case5"
+        let clickedRow = "\u{25CF} report.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([cwd + "/report.md"]))
+        #expect(resolver.wrappedPathSeed(in: clickedRow, column: 2, cwd: cwd) == nil)
+    }
+
+    // design-decision-b1-fallback-policy.md rule 1 — required test 6: two
+    // genuinely incomparable (neither containing the other) ASCII 2-row
+    // successes on either side of the clicked row must reject, not guess
+    // — and, being all-ASCII, must never be confused with the
+    // click-only, non-ASCII fallback either.
+    @Test func genuinelyAmbiguousSpansNeverFallBackForEitherPurpose() throws {
+        let cwd = "/tmp/case6"
+        let previousRow = "a/pre"
+        let clickedRow = "mid/x.txt"
+        let nextRow = "y/z.md"
+        let previousCandidate = cwd + "/a/premid/x.txt"
+        let nextCandidate = cwd + "/mid/x.txty/z.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([previousCandidate, nextCandidate]))
+        let rows = [previousRow, clickedRow, nextRow]
+
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+        #expect(seed.directions == [.previous, .next])
+        // columns: 5 — both `previousRow` (index 4) and `clickedRow`
+        // (index 8, already past it) reach the strict right edge, so
+        // BOTH the (previous, clicked) and (clicked, next) 2-row spans
+        // are independently eligible and independently resolve — neither
+        // contains the other's row range.
+        #expect(
+            resolver.resolveWrappedCandidate(
+                seed: seed, rows: rows, clickedIndex: 1, columns: 5, cwd: cwd, purpose: .click
+            ) == nil
+        )
+        #expect(
+            resolver.resolveWrappedCandidate(
+                seed: seed, rows: rows, clickedIndex: 1, columns: 5, cwd: cwd, purpose: .hover
+            ) == nil
+        )
+    }
+
+    // design-decision-b1-fallback-policy.md rule 1 — required test 7: an
+    // all-ASCII, multi-row fixture where NOTHING on disk exists exhausts
+    // the evaluator's probe budget without ever succeeding — this must
+    // still never fall back to the legacy overload for either purpose.
+    @Test func probeBudgetExhaustionNeverFallsBackForEitherPurpose() throws {
+        let cwd = "/tmp/case7"
+        // Same shape as `TerminalWrapGeometryTests`'
+        // `fourRowResolveStaysWithinTheProbeBudget` fixture, but with NO
+        // existing paths at all — every span the evaluator considers
+        // fails on candidate existence, exhausting the fixed 15-probe
+        // budget on a center click before the search can even conclude.
+        let rows = ["re/sea", "rch/do", "cs/rep", "ort.md"]
+        let resolver = TerminalPathResolver(fileExists: existsIn([]))
+
+        let seed = try #require(resolver.wrappedPathSeed(in: rows[1], column: 0, cwd: cwd))
+        #expect(
+            resolver.resolveWrappedCandidate(
+                seed: seed, rows: rows, clickedIndex: 1, columns: 6, cwd: cwd, purpose: .click
+            ) == nil
+        )
+        #expect(
+            resolver.resolveWrappedCandidate(
+                seed: seed, rows: rows, clickedIndex: 1, columns: 6, cwd: cwd, purpose: .hover
+            ) == nil
+        )
     }
 }

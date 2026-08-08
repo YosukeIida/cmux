@@ -12,9 +12,19 @@ import CmuxTerminalCore
     // offset shape review Blocking 6 flagged as at risk of a 1-row
     // conflation). previousRow (row 4) supplies the `.previous` fragment;
     // nextRow (row 6) is empty, so only `.previous` resolves.
-    private static let existingPath = "/Users/dev/project/very-long-directory-name/file.txt"
-    private static let previousRowText = "/Users/dev/project/very-long-directory-name/"
+    //
+    // design-decision-b1-fallback-policy.md rule 5 — `previousRowText` is
+    // padded to exactly `makeRequest`'s default `gridColumns` (80) so it
+    // genuinely reaches the strict physical right edge: a row that does
+    // NOT reach the edge in an 80-column grid isn't a real hard wrap at
+    // all, and B1 correctly stopped admitting it via legacy fallback.
+    // Every test below now exercises the geometry-aware evaluator's own
+    // success path (not a fallback) for this fixture — the SAME final
+    // candidate/ranges either way, since 2-row extraction is identical
+    // between the two paths.
+    private static let previousRowText = "/Users/dev/project/very-long-directory-name-padded-to-reach-full-eighty-columns/"
     private static let clickedRowText = "file.txt"
+    private static let existingPath = previousRowText + clickedRowText
 
     // #8810 widened the read window from clicked±1 (3 rows) to clicked±3
     // (7 rows) — `previousRowText`/`clickedRowText` always sit at
@@ -594,8 +604,17 @@ import CmuxTerminalCore
             Issue.record("expected a wrapped-path seed for the click-only fixture")
             return
         }
+        // review B4/design-decision-b1-fallback-policy.md rule 6 — the
+        // shared entry point with `purpose: .click`, not the (now
+        // module-internal) legacy 2-row overload directly: this is the
+        // SAME composition production's click path calls.
+        // columns: `previousRowText.count` — it must reach the strict
+        // right edge for the geometry-aware evaluator's fullness guard to
+        // accept this 2-row join at all (a too-wide grid would reject it
+        // outright, defeating the test before it exercises anything).
         let resolution = clickResolver.resolveWrappedCandidate(
-            seed: seed, previousRow: previousRowText, nextRow: nil, cwd: "/tmp"
+            seed: seed, rows: [previousRowText, clickedRowText], clickedIndex: 1, columns: previousRowText.count,
+            cwd: "/tmp", purpose: .click
         )
 
         #expect(resolution?.path == clickOnlyPath)

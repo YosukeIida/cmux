@@ -542,7 +542,8 @@ public actor ExternalHoverWorkService {
         // geometry-aware evaluator first, legacy 2-row fallback only if
         // that finds nothing.
         guard let resolved = resolver.resolveWrappedCandidate(
-            seed: seed, rows: lines, clickedIndex: clickedIndex, columns: request.gridColumns, cwd: request.cwd
+            seed: seed, rows: lines, clickedIndex: clickedIndex, columns: request.gridColumns, cwd: request.cwd,
+            purpose: .hover
         ) else {
 #if DEBUG
             if diagnosticsOn {

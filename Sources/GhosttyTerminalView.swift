@@ -7354,7 +7354,8 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         // whole viewport capture; the shared entry point slices it down
         // to the clicked±3 window it and hover both use.
         guard let candidate = resolver.resolveWrappedCandidate(
-            seed: seed, rows: snapshot.lines, clickedIndex: cell.row, columns: Int(metrics.columns), cwd: cwd
+            seed: seed, rows: snapshot.lines, clickedIndex: cell.row, columns: Int(metrics.columns), cwd: cwd,
+            purpose: .click
         ) else {
             // Shape-only diagnostic (never raw row/token/fragment text) —
             // structured fields first, `cwd` last, same redaction reason
