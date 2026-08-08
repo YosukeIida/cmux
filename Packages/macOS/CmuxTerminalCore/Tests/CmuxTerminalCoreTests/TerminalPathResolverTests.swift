@@ -860,6 +860,38 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
         #expect(candidate.path == joinedPath)
     }
+
+    // design-answer-bugB-ascii-guard.md (issue #8810 bug B) — a THIRD live
+    // dogfood shape, structurally identical to the two above except the
+    // previous row is prefixed by Claude Code's own bullet ("●", U+25CF,
+    // non-ASCII). This is not a bug: it's a pinning test for an existing,
+    // intended fail-closed.
+    //
+    // 非ASCII行(例: Claude Codeのbullet "●")に対する .previous 方向のfragment抽出は
+    // 意図的にfail-closed(nil→noFragment)。理由: startColumn/endColumnはterminal-cell
+    // indexであり、非ASCII文字(East Asian Ambiguous幅など)が混在するとcharacter index
+    // とcell indexの対応が崩れるため。cell-awareマッピングが将来実装された場合、この
+    // assertは変化する想定(design裁定 design-answer-bugB-ascii-guard.md参照)。
+    //
+    // The `.next` direction (row32, pure ASCII) is unaffected and still
+    // succeeds — pinned here too, as proof `leadingPieceNotPathPrefixShaped`
+    // was never relaxed to "fix" the unrelated `.previous` fail-closed.
+    @Test func bulletPrefixedPreviousRowFailsClosedAsIntendedNextDirectionUnaffected() throws {
+        let cwd = "/tmp/bugB"
+        let row30 = "\u{25CF} research/docs/notes/2026-07-31_key_cost_volume_price_and_probab"
+        let row31 = "  ility_floor.md"
+        let row32 = "  research/docs/notes/2026-07-31_scaffold_kl_foundations_and_meas"
+        let mdFile = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
+        let htmlFile = cwd + "/research/docs/notes/2026-07-31_scaffold_kl_foundations_and_measurement_limits.html"
+        let resolver = TerminalPathResolver(fileExists: existsIn([mdFile, htmlFile]))
+
+        let seed = try #require(resolver.wrappedPathSeed(in: row31, column: 12, cwd: cwd))
+        let outcomes = resolver.diagnoseWrappedCandidate(seed: seed, previousRow: row30, nextRow: row32, cwd: cwd)
+
+        #expect(outcomes[.previous] == .noFragment)
+        #expect(outcomes[.next] == .leadingPieceNotPathPrefixShaped)
+        #expect(resolver.resolveWrappedCandidate(seed: seed, previousRow: row30, nextRow: row32, cwd: cwd) == nil)
+    }
 }
 
 // review-slash-boundary-and-codex-comparison.md's 10 required regression
