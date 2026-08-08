@@ -976,6 +976,81 @@ public struct TerminalPathResolver: Sendable {
         return resolution
     }
 
+    /// issue #8810 symptom 1 — resolves a leading/bullet row when the
+    /// clicked physical row itself is non-ASCII and therefore cannot yield
+    /// a column-ranged ``TerminalWrappedPathSeed``. This is deliberately a
+    /// separate, click-only path from
+    /// ``resolveTextOnlyPreviousFallback(seed:window:cwd:)``: the latter
+    /// handles a click on the ASCII continuation row, while this handles a
+    /// click on the non-ASCII leading row.
+    ///
+    /// The returned resolution always carries
+    /// `.unavailableNonASCIIRow`; the candidate may be opened by click, but
+    /// no caller may derive an underline range from the prefix row's text
+    /// indices. All ordinary `.next` guards (prefix shape, fragment-alone
+    /// existence, candidate shape, cwd resolution, and file existence) are
+    /// still applied by the existing evaluator.
+    public func resolveTextOnlyLeadingRowFallback(
+        clickedRow: String,
+        column: Int,
+        nextRow: String?,
+        cwd: String,
+        purpose: TerminalWrappedResolutionPurpose
+    ) -> TerminalWrappedPathResolution? {
+        guard purpose == .click else { return nil }
+        guard !clickedRow.unicodeScalars.allSatisfy(\.isASCII) else { return nil }
+        guard clickedRow.wrapContinuationToken(
+            atColumn: column,
+            maxIndentation: Self.maxContinuationIndentation
+        ) == nil else { return nil }
+        guard resolveVisibleLinePath(clickedRow, column: column, cwd: cwd) == nil else { return nil }
+        guard let nextRow else { return nil }
+
+        let characters = Array(clickedRow)
+        guard let bodyStart = characters.firstIndex(where: { $0.unicodeScalars.allSatisfy(\.isASCII) }) else {
+            return nil
+        }
+        let body = characters[bodyStart...]
+        guard body.allSatisfy({ $0.unicodeScalars.allSatisfy(\.isASCII) }),
+              column >= bodyStart else {
+            return nil
+        }
+
+        let pathTokens: [String] = body
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { String($0) }
+            .filter { $0.isWrappedPathPrefixShaped }
+        guard pathTokens.count == 1, let token = pathTokens.first else { return nil }
+
+        // The leading row has no trustworthy cell range. The existing
+        // evaluator only needs the token text for its `.next` guards; the
+        // fabricated range is discarded when the successful resolution is
+        // re-expressed as `.unavailableNonASCIIRow` below.
+        let seed = TerminalWrappedPathSeed(
+            directions: [.next],
+            token: token,
+            tokenStartColumn: 0,
+            tokenEndColumn: 0,
+            disposition: .noRowLocalHit
+        )
+        let evaluation = evaluateWrappedCandidate(
+            seed: seed,
+            previousRow: nil,
+            nextRow: nextRow,
+            cwd: cwd
+        )
+        guard case .succeeded(let resolution) = evaluation.outcomes[TerminalWrapDirection.next],
+              evaluation.candidate == resolution else {
+            return nil
+        }
+
+        return TerminalWrappedPathResolution(
+            path: resolution.path,
+            nativeMatchKeys: resolution.nativeMatchKeys,
+            cellSpans: .unavailableNonASCIIRow
+        )
+    }
+
     /// Runs the same independent-per-direction resolution as
     /// ``resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)`` but
     /// returns *why* each named direction succeeded or failed, instead of
