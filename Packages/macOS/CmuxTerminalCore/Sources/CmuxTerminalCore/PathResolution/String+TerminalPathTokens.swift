@@ -382,6 +382,44 @@ extension String {
         return (fragment, start, end + 1)
     }
 
+    /// design-next-round-bundle-8810.md §1 — the same trailing token
+    /// ``trailingContinuationFragmentWithRange()`` extracts, but with
+    /// neither its ASCII guard nor a column range. That guard exists
+    /// ONLY to keep `startColumn`/`endColumn` valid terminal-cell indices
+    /// (a non-ASCII character can occupy a different number of cells
+    /// than `String` character indices assume) — the token's TEXT itself
+    /// never depends on any column projection: trimming trailing
+    /// grid-padding spaces and walking back to the nearest whitespace
+    /// boundary is purely textual, Character-indexed work.
+    ///
+    /// Exists so `TerminalPathResolver`'s `.previous`-direction
+    /// resolution can still extract a real fragment from a non-ASCII
+    /// previous row when the caller has no use for a column range — the
+    /// click-only fallback design-next-round-bundle-8810.md §1
+    /// specifies. (B) ExternalHover's underline is the one thing that
+    /// DOES need columns, so it never resolves through this path (see
+    /// ``TerminalWrappedCellSpans/unavailableNonASCIIRow``).
+    ///
+    /// - Returns: The trailing fragment, or `nil` for a row that's empty
+    ///   or entirely whitespace.
+    func trailingContinuationFragmentText() -> String? {
+        let characters = Array(self)
+        guard !characters.isEmpty else { return nil }
+
+        var end = characters.count - 1
+        while end >= 0, characters[end] == " " {
+            end -= 1
+        }
+        guard end >= 0, !characters.isWrapTokenBoundary(at: end) else { return nil }
+
+        var start = end
+        while start > 0, !characters.isWrapTokenBoundary(at: start - 1) {
+            start -= 1
+        }
+        let fragment = String(characters[start...end])
+        return fragment.isEmpty ? nil : fragment
+    }
+
     /// final-spec-scope-expansion-8810.md §1 — the 0-indexed column of the
     /// row's last non-whitespace character, for the contiguous-span
     /// evaluator's fullness guard ("does this row reach the strict

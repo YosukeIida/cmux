@@ -86,16 +86,24 @@ public struct TerminalWrappedTokenShape: Sendable, Equatable {
 /// would have stopped at (never changing what it actually decides — see
 /// ``TerminalPathResolver/diagnoseCandidateShape(seed:previousRow:nextRow:cwd:gridColumns:)``'s
 /// doc). `nil` fields mean that step's INPUT was unavailable (e.g. no
-/// fragment extracted at all), not that the check failed.
+/// fragment extracted at all) OR unavailable in COLUMN-RANGED form (a
+/// non-ASCII `.previous` adjacent row where `outcome` itself succeeded
+/// only through ``String/trailingContinuationFragmentText()``'s
+/// text-only fallback, design-next-round-bundle-8810.md §1) — never that
+/// the check failed.
 public struct TerminalWrappedDirectionShapeDiagnostic: Sendable, Equatable {
     /// The REAL decision `resolveSingleDirection` makes for this
     /// direction — identical to what `diagnoseWrappedCandidate` reports.
+    /// May be `.succeeded` even when `fragmentShape` below is `nil` (the
+    /// text-only fallback case above) — this field alone is the ground
+    /// truth for whether the direction resolved, `fragmentShape` is
+    /// purely a column-shape extra.
     public let outcome: TerminalWrappedCandidateDirectionOutcome
     public let fragmentShape: TerminalWrappedTokenShape?
     /// Whether the leading piece of this direction's join (the clicked
     /// token for `.next`, the adjacent fragment for `.previous`) is
-    /// itself path-prefix-shaped — `nil` only if no fragment was
-    /// extracted at all.
+    /// itself path-prefix-shaped — `nil` only if no COLUMN-RANGED
+    /// fragment was extracted (see this type's own doc).
     public let leadingPieceIsPathPrefixShaped: Bool?
     /// Whether the joined candidate is shaped like a real path —
     /// computed even when an earlier guard (prefix shape, fragment-alone
@@ -771,15 +779,48 @@ public struct TerminalPathResolver: Sendable {
         cwd: String
     ) -> TerminalWrappedCandidateDirectionOutcome {
         let token = seed.token
-        let fragmentMatch: (fragment: String, startColumn: Int, endColumn: Int)?
+        // design-next-round-bundle-8810.md §1 — `.next` always uses the
+        // guarded, column-ranged extractor (the clicked column is the
+        // only place columns matter for THIS row's own token, but
+        // `.next`'s fragment sits on the row the clicked column never
+        // touches — still guarded, unrelaxed). `.previous` prefers that
+        // same guarded extractor too — (B) ExternalHover's underline
+        // needs its column range — but falls back to
+        // ``String/trailingContinuationFragmentText()`` when the guarded
+        // extractor fails ONLY because `adjacentRow` is non-ASCII: the
+        // trailing fragment's TEXT never depended on any column
+        // projection at all, unlike the guard's actual reason to exist.
+        // `fragmentColumns == nil` after this means the fallback was
+        // taken, and the eventual `.succeeded` result reports
+        // `.unavailableNonASCIIRow` instead of guessing a column range.
+        //
+        // This fallback is reachable ONLY through this 2-row legacy
+        // path: `evaluateContiguousSpans` (the geometry-aware, multi-row
+        // evaluator) never calls `resolveSingleDirection` at all — it
+        // extracts its own pieces directly, always through the guarded
+        // extractors — so a `geometry` value in play always means the
+        // guarded extractor and nothing else, matching that design's
+        // rule 2 ("geometry が渡されている場合は text-only 経路を使わない").
+        let fragment: String
+        let fragmentColumns: (startColumn: Int, endColumn: Int)?
         switch direction {
         case .next:
-            fragmentMatch = adjacentRow.leadingContinuationFragmentWithRange(maxIndentation: Self.maxContinuationIndentation)
+            guard let match = adjacentRow.leadingContinuationFragmentWithRange(
+                maxIndentation: Self.maxContinuationIndentation
+            ) else { return .noFragment }
+            fragment = match.fragment
+            fragmentColumns = (match.startColumn, match.endColumn)
         case .previous:
-            fragmentMatch = adjacentRow.trailingContinuationFragmentWithRange()
+            if let match = adjacentRow.trailingContinuationFragmentWithRange() {
+                fragment = match.fragment
+                fragmentColumns = (match.startColumn, match.endColumn)
+            } else if let textOnly = adjacentRow.trailingContinuationFragmentText() {
+                fragment = textOnly
+                fragmentColumns = nil
+            } else {
+                return .noFragment
+            }
         }
-        guard let fragmentMatch else { return .noFragment }
-        let fragment = fragmentMatch.fragment
         guard fragment.count <= Self.maxWrappedFragmentLength else { return .fragmentTooLong }
 
         // The fragment sum is checked before building the joined string so
@@ -813,7 +854,9 @@ public struct TerminalPathResolver: Sendable {
         let explicitSlashSeam: Bool
         switch direction {
         case .next:
-            explicitSlashSeam = token.hasSuffix("/") && fragmentMatch.startColumn == 0
+            // `.next`'s `fragmentColumns` is always populated (guarded
+            // extraction is the only branch above for that direction).
+            explicitSlashSeam = token.hasSuffix("/") && fragmentColumns?.startColumn == 0
         case .previous:
             explicitSlashSeam = fragment.hasSuffix("/") && seed.tokenStartColumn == 0
         }
@@ -843,22 +886,32 @@ public struct TerminalPathResolver: Sendable {
         // Order doesn't encode meaning (a caller materializes each by its
         // own rowOffsetFromClicked), but clicked-first matches this type's
         // own "clicked token, then adjacent fragment" narrative elsewhere.
-        let cellSpans = [
-            TerminalWrappedPathCellSpan(
-                rowOffsetFromClicked: 0,
-                startColumn: seed.tokenStartColumn,
-                endColumn: seed.tokenEndColumn
-            ),
-            TerminalWrappedPathCellSpan(
-                rowOffsetFromClicked: direction == .previous ? -1 : 1,
-                startColumn: fragmentMatch.startColumn,
-                endColumn: fragmentMatch.endColumn
-            ),
-        ]
+        // `fragmentColumns == nil` (the text-only fallback was taken)
+        // means there is no real column range to report at all — never
+        // guessed, never silently dropped to `.available([])` (which
+        // would read as "this resolution legitimately has no spans," a
+        // different case) — see ``TerminalWrappedCellSpans``'s own doc.
+        let cellSpans: TerminalWrappedCellSpans
+        if let fragmentColumns {
+            cellSpans = .available([
+                TerminalWrappedPathCellSpan(
+                    rowOffsetFromClicked: 0,
+                    startColumn: seed.tokenStartColumn,
+                    endColumn: seed.tokenEndColumn
+                ),
+                TerminalWrappedPathCellSpan(
+                    rowOffsetFromClicked: direction == .previous ? -1 : 1,
+                    startColumn: fragmentColumns.startColumn,
+                    endColumn: fragmentColumns.endColumn
+                ),
+            ])
+        } else {
+            cellSpans = .unavailableNonASCIIRow
+        }
         return .succeeded(TerminalWrappedPathResolution(
             path: standardizedPath,
             nativeMatchKeys: matchKeys,
-            cellSpans: .available(cellSpans)
+            cellSpans: cellSpans
         ))
     }
 
