@@ -33,6 +33,32 @@ import CmuxTerminalCore
     // `topRow`/`rowCount` the service actually asks for instead of
     // returning one fixed string that only happened to line up with the
     // OLD, narrower window.
+    // review B3 — every fixture below that wants a COHERENT read (no
+    // metrics mismatch) routes through this, mirroring production's own
+    // `coherentPhysicalRowsSnapshot` contract: build a snapshot from
+    // `physicalRowsText`'s deterministic text, at exactly the columns the
+    // request expects (so `metricsBefore == metricsAfter == expected`
+    // holds trivially for every "normal" test that isn't itself testing
+    // the mismatch path).
+    private static func coherentSnapshot(
+        topRow: UInt32, rowCount: UInt32, columns: Int
+    ) -> TerminalPhysicalRowsSnapshot? {
+        TerminalPhysicalRowsSnapshot(
+            rawText: physicalRowsText(topRow: topRow, rowCount: rowCount),
+            topRow: topRow, expectedRowCount: rowCount, columns: columns
+        )
+    }
+
+    // review B4 — the strict-full 4-row fixture's own row-to-text
+    // mapping (absolute rows 4-7, matching `TerminalWrapGeometryTests`'
+    // `exactThreeAndFourRowNormalCasesResolveFromAnyClickedRow`), shared
+    // between the reader closure and the setter-text assertion so
+    // neither can silently drift from the other.
+    private static func fourRowFixtureRawText(topRow: UInt32, rowCount: UInt32) -> String {
+        let fixtureRows: [UInt32: String] = [4: "re/sea", 5: "rch/do", 6: "cs/rep", 7: "ort.md"]
+        return (0..<Int(rowCount)).map { fixtureRows[topRow + UInt32($0)] ?? "" }.joined(separator: "\n") + "\n"
+    }
+
     private static func physicalRowsText(topRow: UInt32, rowCount: UInt32) -> String {
         (0..<Int(rowCount)).map { offset -> String in
             switch Int(topRow) + offset {
@@ -70,6 +96,11 @@ import CmuxTerminalCore
         // and a later render-triggered drain were attributed to the
         // SAME event.
         var setterHostEventIDs: [UInt64] = []
+        // review B4 — the exact raw bytes/ranges the LAST `callSetter`
+        // invocation received, so a test can assert them directly
+        // instead of only counting the call.
+        var lastSetterText: String?
+        var lastSetterRanges: [ExternalHoverCellRangeValue]?
         var drainCalls = 0
         var drainedLifetimeSurfaces: [RuntimeSurfaceLifetimeID] = []
         // Review round3 B3: how many times the injected
@@ -142,10 +173,10 @@ import CmuxTerminalCore
         ExternalHoverWorkService(
             teardownCoordinator: teardownCoordinator,
             resolver: TerminalPathResolver(fileExists: { $0 == Self.existingPath }),
-            readPhysicalRows: { _, topRow, rowCount in
+            readPhysicalRows: { _, topRow, rowCount, expectedColumns, _ in
                 counts.reads += 1
                 onRead?()
-                return Self.physicalRowsText(topRow: topRow, rowCount: rowCount)
+                return Self.coherentSnapshot(topRow: topRow, rowCount: rowCount, columns: expectedColumns)
             },
             callSetter: { _, _, _, _, _, hostEventID in
                 counts.setterCalls += 1
@@ -270,9 +301,11 @@ import CmuxTerminalCore
         let service = ExternalHoverWorkService(
             teardownCoordinator: teardownCoordinator,
             resolver: TerminalPathResolver(fileExists: { $0 == mdFile || $0 == htmlFile }),
-            readPhysicalRows: { _, _, _ in
+            readPhysicalRows: { _, topRow, rowCount, expectedColumns, _ in
                 counts.reads += 1
-                return physicalRowsText
+                return TerminalPhysicalRowsSnapshot(
+                    rawText: physicalRowsText, topRow: topRow, expectedRowCount: rowCount, columns: expectedColumns
+                )
             },
             callSetter: { _, _, _, _, _, hostEventID in
                 counts.setterCalls += 1
@@ -404,11 +437,14 @@ import CmuxTerminalCore
         let service = ExternalHoverWorkService(
             teardownCoordinator: coordinator,
             resolver: TerminalPathResolver(fileExists: { $0 == Self.existingPath }),
-            readPhysicalRows: { _, topRow, rowCount in
+            readPhysicalRows: { _, topRow, rowCount, expectedColumns, _ in
                 counts.reads += 1
-                return returnResolvable.withLock { $0 }
+                let rawText = returnResolvable.withLock { $0 }
                     ? Self.physicalRowsText(topRow: topRow, rowCount: rowCount)
                     : Array(repeating: "", count: Int(rowCount)).joined(separator: "\n") + "\n"
+                return TerminalPhysicalRowsSnapshot(
+                    rawText: rawText, topRow: topRow, expectedRowCount: rowCount, columns: expectedColumns
+                )
             },
             callSetter: { _, _, _, _, _, hostEventID in
                 counts.setterCalls += 1
@@ -928,9 +964,9 @@ import CmuxTerminalCore
         let service = ExternalHoverWorkService(
             teardownCoordinator: teardownCoordinator,
             resolver: TerminalPathResolver(fileExists: { $0 == Self.existingPath }),
-            readPhysicalRows: { _, topRow, rowCount in
+            readPhysicalRows: { _, topRow, rowCount, expectedColumns, _ in
                 counts.reads += 1
-                return Self.physicalRowsText(topRow: topRow, rowCount: rowCount)
+                return Self.coherentSnapshot(topRow: topRow, rowCount: rowCount, columns: expectedColumns)
             },
             callSetter: { _, _, _, _, _, hostEventID in
                 counts.setterCalls += 1
@@ -1580,5 +1616,207 @@ import CmuxTerminalCore
         await service.withdrawCurrentCandidate(request: staleRequest, reason: "test.stale")
 
         #expect(counts.clearCalls == 0)
+    }
+
+    // MARK: - review B3: coherentPhysicalRowsSnapshot A-B-A contract
+
+    // design-decision B3/final-spec §2.3/§9 — the SAME function
+    // production's `readPhysicalRows` closure calls
+    // (`GhosttyApp.externalHoverWorkService`'s implementation), tested
+    // directly here as the pure decision it is.
+
+    @Test func coherentSnapshotRejectsAMetricsBeforeMismatch() {
+        let snapshot = ExternalHoverWorkService.coherentPhysicalRowsSnapshot(
+            rawText: "a\nb\n", topRow: 0, expectedRowCount: 2, expectedColumns: 80, expectedViewportRows: 24,
+            metricsBefore: (columns: 79, rows: 24), // stale — a resize raced the read
+            metricsAfter: (columns: 80, rows: 24)
+        )
+        #expect(snapshot == nil)
+    }
+
+    @Test func coherentSnapshotRejectsAMetricsAfterMismatch() {
+        let snapshot = ExternalHoverWorkService.coherentPhysicalRowsSnapshot(
+            rawText: "a\nb\n", topRow: 0, expectedRowCount: 2, expectedColumns: 80, expectedViewportRows: 24,
+            metricsBefore: (columns: 80, rows: 24),
+            metricsAfter: (columns: 80, rows: 25) // rows changed mid-read
+        )
+        #expect(snapshot == nil)
+    }
+
+    @Test func coherentSnapshotRejectsAViewportRowCountMismatch() {
+        let snapshot = ExternalHoverWorkService.coherentPhysicalRowsSnapshot(
+            rawText: "a\nb\n", topRow: 0, expectedRowCount: 2, expectedColumns: 80, expectedViewportRows: 24,
+            metricsBefore: (columns: 80, rows: 24),
+            metricsAfter: (columns: 80, rows: 24)
+        )
+        #expect(snapshot != nil, "sanity: identical, matching metrics on both sides must succeed")
+
+        let mismatched = ExternalHoverWorkService.coherentPhysicalRowsSnapshot(
+            rawText: "a\nb\n", topRow: 0, expectedRowCount: 2, expectedColumns: 80, expectedViewportRows: 24,
+            metricsBefore: (columns: 80, rows: 23), // reflow shrank the viewport before the read even started
+            metricsAfter: (columns: 80, rows: 23)
+        )
+        #expect(mismatched == nil)
+    }
+
+    @Test func coherentSnapshotPreservesRawTextByteForByteIncludingATrailingNewlineSentinel() throws {
+        let rawText = "line0\nline1\n" // trailing-newline sentinel for a 2-row read
+        let snapshot = try #require(ExternalHoverWorkService.coherentPhysicalRowsSnapshot(
+            rawText: rawText, topRow: 3, expectedRowCount: 2, expectedColumns: 40, expectedViewportRows: 24,
+            metricsBefore: (columns: 40, rows: 24),
+            metricsAfter: (columns: 40, rows: 24)
+        ))
+        // Forwarded EXACTLY as given — never reconstructed from `rows`
+        // (which would drop the sentinel newline `rows.joined` could
+        // never reproduce byte-for-byte), matching
+        // `TerminalPhysicalRowsSnapshot`'s own "byte-for-byte" contract.
+        #expect(snapshot.rawText == rawText)
+        #expect(snapshot.rows == ["line0", "line1"])
+        #expect(snapshot.columns == 40)
+        #expect(snapshot.topRow == 3)
+    }
+
+    // MARK: - review B4: production-shared composition, strict-full multi-row
+
+    // review §B4 — every other hover test in this file uses
+    // `gridColumns: 80` specifically so the geometry-aware evaluator
+    // fails closed and legacy fallback exercises the tested behavior
+    // instead (see this file's own fixture doc). This one deliberately
+    // does NOT: a genuinely strict-full 4-row fixture (identical in
+    // shape to `TerminalWrapGeometryTests.
+    // exactThreeAndFourRowNormalCasesResolveFromAnyClickedRow`), read
+    // through the SAME `coherentPhysicalRowsSnapshot`-based reader
+    // composition production uses, must reach the setter with the exact
+    // raw bytes, every winning cell range, and the resolved path —
+    // exactly once.
+    @Test func strictFullFourRowFixtureReachesTheSetterExactlyOnceThroughTheSharedSnapshotComposition() async {
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let cwd = "/tmp"
+        let expectedCandidate = "/tmp/re/search/docs/report.md"
+        // Absolute rows 4,5,6,7 — clicked row 5 (local index 3 once
+        // read at topRow 2) is the SAME "rch/do" clicked token
+        // `TerminalWrapGeometryTests`' own 4-row fixture clicks, so this
+        // exercises the identical evaluator success path, just reached
+        // through the real hover request/read pipeline instead of a
+        // bare resolver call.
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let mirror = HoverCallbackMirror()
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: true, visible: true))
+        let mailboxCoordinator = Self.makeCoordinator()
+
+        let service = ExternalHoverWorkService(
+            teardownCoordinator: teardownCoordinator,
+            resolver: TerminalPathResolver(fileExists: { $0 == expectedCandidate }),
+            // review B4 — the SAME `coherentPhysicalRowsSnapshot`
+            // composition production's closure delegates to, not a
+            // fixed/pre-baked snapshot: this reader still does its own
+            // (trivially matching, since nothing races in a test)
+            // before/read/after sequence.
+            readPhysicalRows: { _, topRow, rowCount, expectedColumns, expectedViewportRows in
+                counts.reads += 1
+                return ExternalHoverWorkService.coherentPhysicalRowsSnapshot(
+                    rawText: Self.fourRowFixtureRawText(topRow: topRow, rowCount: rowCount),
+                    topRow: topRow, expectedRowCount: rowCount, expectedColumns: expectedColumns,
+                    expectedViewportRows: expectedViewportRows,
+                    metricsBefore: (columns: expectedColumns, rows: expectedViewportRows),
+                    metricsAfter: (columns: expectedColumns, rows: expectedViewportRows)
+                )
+            },
+            callSetter: { _, topRow, rowCount, text, ranges, hostEventID in
+                counts.setterCalls += 1
+                counts.setterHostEventIDs.append(hostEventID)
+                counts.lastSetterText = text
+                counts.lastSetterRanges = ranges
+                return HoverActivationTokenValue(bits: (1, 1, 1, 1))
+            },
+            callClear: { _, token in
+                counts.clearCalls += 1
+                counts.clearedTokens.append(token)
+            },
+            drainDiagnostics: { lease, capacity in
+                counts.drainCalls += 1
+                counts.drainedLifetimeSurfaces.append(lease.lifetimeID)
+                return (entries: [], droppedCountCumulative: 0)
+            }
+        )
+
+        let request = ExternalHoverWorkRequest(
+            lifetimeID: lifetimeID, surface: surface, requestGeneration: 1,
+            cell: ExternalHoverGridCell(row: 5, column: 0), viewportRowCount: 10, gridColumns: 6, cwd: cwd,
+            mirror: mirror, coordinator: mailboxCoordinator, surfaceSerial: 0
+        )
+        await service.submit(request).value
+
+        #expect(counts.setterCalls == 1)
+        #expect(counts.lastSetterText == Self.fourRowFixtureRawText(topRow: 2, rowCount: 7))
+        #expect(counts.lastSetterRanges?.sorted { $0.row < $1.row } == [
+            ExternalHoverCellRangeValue(row: 4, startColumn: 0, endColumn: 6),
+            ExternalHoverCellRangeValue(row: 5, startColumn: 0, endColumn: 6),
+            ExternalHoverCellRangeValue(row: 6, startColumn: 0, endColumn: 6),
+            ExternalHoverCellRangeValue(row: 7, startColumn: 0, endColumn: 6),
+        ])
+        let cache = await service.debugCache(for: lifetimeID)
+        #expect(cache?.path == expectedCandidate)
+    }
+
+    // review §B4 — the identical fixture, but with `gridColumns: 80`
+    // (none of the 6-character rows remotely reach an 80-column strict
+    // right edge): the geometry evaluator correctly rejects every span
+    // for fullness, and design-decision-b1-fallback-policy.md rule 5
+    // forbids falling back — the setter must never be called at all.
+    @Test func nonFullFourRowFixtureNeverReachesTheSetter() async {
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let cwd = "/tmp"
+        let expectedCandidate = "/tmp/re/search/docs/report.md"
+
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let mirror = HoverCallbackMirror()
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: true, visible: true))
+        let mailboxCoordinator = Self.makeCoordinator()
+
+        let service = ExternalHoverWorkService(
+            teardownCoordinator: teardownCoordinator,
+            resolver: TerminalPathResolver(fileExists: { $0 == expectedCandidate }),
+            readPhysicalRows: { _, topRow, rowCount, expectedColumns, expectedViewportRows in
+                counts.reads += 1
+                return ExternalHoverWorkService.coherentPhysicalRowsSnapshot(
+                    rawText: Self.fourRowFixtureRawText(topRow: topRow, rowCount: rowCount),
+                    topRow: topRow, expectedRowCount: rowCount, expectedColumns: expectedColumns,
+                    expectedViewportRows: expectedViewportRows,
+                    metricsBefore: (columns: expectedColumns, rows: expectedViewportRows),
+                    metricsAfter: (columns: expectedColumns, rows: expectedViewportRows)
+                )
+            },
+            callSetter: { _, _, _, _, _, hostEventID in
+                counts.setterCalls += 1
+                counts.setterHostEventIDs.append(hostEventID)
+                return HoverActivationTokenValue(bits: (1, 1, 1, 1))
+            },
+            callClear: { _, token in
+                counts.clearCalls += 1
+                counts.clearedTokens.append(token)
+            },
+            drainDiagnostics: { lease, capacity in
+                counts.drainCalls += 1
+                counts.drainedLifetimeSurfaces.append(lease.lifetimeID)
+                return (entries: [], droppedCountCumulative: 0)
+            }
+        )
+
+        let request = ExternalHoverWorkRequest(
+            lifetimeID: lifetimeID, surface: surface, requestGeneration: 1,
+            cell: ExternalHoverGridCell(row: 5, column: 0), viewportRowCount: 10, gridColumns: 80, cwd: cwd,
+            mirror: mirror, coordinator: mailboxCoordinator, surfaceSerial: 0
+        )
+        await service.submit(request).value
+
+        #expect(counts.reads == 1, "the read itself must still happen — only the resolved candidate is rejected")
+        #expect(counts.setterCalls == 0)
     }
 }

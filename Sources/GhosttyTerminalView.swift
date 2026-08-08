@@ -391,11 +391,15 @@ class GhosttyApp {
     /// goes through the actor.
     static let externalHoverWorkService = ExternalHoverWorkService(
         teardownCoordinator: GhosttyApp.terminalSurfaceRuntimeTeardown,
-        readPhysicalRows: { lease, topRow, rowCount in
-            var metrics = ghostty_surface_grid_metrics_s()
-            guard ghostty_surface_grid_metrics(lease.surface, &metrics),
-                  metrics.columns > 0 else { return nil }
-            let columns = UInt32(metrics.columns)
+        // review B3/final-spec §2.3/§9 — the A-B-A metrics contract:
+        // metrics-before, the raw read, metrics-after, all within this
+        // one lease, with the actual before/after-vs-expected comparison
+        // delegated to `ExternalHoverWorkService.coherentPhysicalRowsSnapshot`
+        // — the SAME function tests call — never duplicated inline here.
+        readPhysicalRows: { lease, topRow, rowCount, expectedColumns, expectedViewportRows in
+            var before = ghostty_surface_grid_metrics_s()
+            guard ghostty_surface_grid_metrics(lease.surface, &before), before.columns > 0 else { return nil }
+            let columns = UInt32(before.columns)
             let topLeft = ghostty_point_s(
                 tag: GHOSTTY_POINT_VIEWPORT,
                 coord: GHOSTTY_POINT_COORD_EXACT,
@@ -412,8 +416,23 @@ class GhosttyApp {
             var text = ghostty_text_s()
             guard ghostty_surface_read_text_physical_rows(lease.surface, selection, &text) else { return nil }
             defer { ghostty_surface_free_text(lease.surface, &text) }
-            guard let ptr = text.text, text.text_len > 0 else { return "" }
-            return String(decoding: Data(bytes: ptr, count: Int(text.text_len)), as: UTF8.self)
+            let rawText: String
+            if let ptr = text.text, text.text_len > 0 {
+                rawText = String(decoding: Data(bytes: ptr, count: Int(text.text_len)), as: UTF8.self)
+            } else {
+                rawText = ""
+            }
+            var after = ghostty_surface_grid_metrics_s()
+            guard ghostty_surface_grid_metrics(lease.surface, &after) else { return nil }
+            return ExternalHoverWorkService.coherentPhysicalRowsSnapshot(
+                rawText: rawText,
+                topRow: topRow,
+                expectedRowCount: rowCount,
+                expectedColumns: expectedColumns,
+                expectedViewportRows: expectedViewportRows,
+                metricsBefore: (columns: Int(before.columns), rows: UInt32(before.rows)),
+                metricsAfter: (columns: Int(after.columns), rows: UInt32(after.rows))
+            )
         },
         callSetter: { lease, topRow, rowCount, text, ranges, hostEventID in
             let cRanges = ranges.map {
@@ -7113,6 +7132,11 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             surface: surface,
             requestGeneration: hoverEventID,
             cell: ExternalHoverGridCell(row: 0, column: 0),
+            // Placeholders — `withdrawCurrentCandidate` never resolves,
+            // reads, or A-B-A-checks anything, so `viewportRowCount`/
+            // `gridColumns` here are never compared against real grid
+            // metrics; only `withdrawalAuthorizationVerdict`'s
+            // lifetime/event check runs.
             viewportRowCount: 1,
             gridColumns: 1,
             cwd: "",
@@ -7270,6 +7294,33 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         return TerminalPhysicalViewportSnapshot(lines: lines)
     }
 
+    /// review B4/cmux-shared-behavior policy — the "seed → shared
+    /// resolve" step of `prepareCommandClickContext`'s pipeline,
+    /// extracted to a free function (no `self`, so it needs no live
+    /// AppKit view/Ghostty surface) so a test can call the EXACT
+    /// composition production uses — the metrics/cell → coherent
+    /// snapshot part above it stays inline (review B4 explicitly accepts
+    /// that private AppKit/C API can't be fixture-ized), but this part
+    /// can, and now is.
+    ///
+    /// `purpose: .click` is fixed HERE, not passed in — this is the only
+    /// call site in the file, and the fixed value is exactly what
+    /// design-decision-b1-fallback-policy.md rule 2 requires: reverting
+    /// it (or routing through the demoted legacy overload instead) fails
+    /// `resolveCommandClickWrappedCandidateTests`.
+    static func resolveCommandClickWrappedCandidate(
+        resolver: TerminalPathResolver,
+        seed: TerminalWrappedPathSeed,
+        rows: [String],
+        clickedIndex: Int,
+        columns: Int,
+        cwd: String
+    ) -> TerminalWrappedPathResolution? {
+        resolver.resolveWrappedCandidate(
+            seed: seed, rows: rows, clickedIndex: clickedIndex, columns: columns, cwd: cwd, purpose: .click
+        )
+    }
+
     /// Prepares a hard-wrapped-path command-click candidate, run just
     /// before Ghostty's release call (see `performCommandClickRelease`).
     ///
@@ -7347,15 +7398,16 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             return abort("noSeed row=\(cell.row) column=\(cell.column)")
         }
 
-        // cmux-shared-behavior policy — the SAME entry point the hover
-        // path calls (`ExternalHoverWorkService.resolveFully`): the
-        // geometry-aware, multi-row evaluator first, the legacy 2-row
-        // overload only if that finds nothing. `snapshot.lines` is the
-        // whole viewport capture; the shared entry point slices it down
-        // to the clicked±3 window it and hover both use.
-        guard let candidate = resolver.resolveWrappedCandidate(
-            seed: seed, rows: snapshot.lines, clickedIndex: cell.row, columns: Int(metrics.columns), cwd: cwd,
-            purpose: .click
+        // review B4/cmux-shared-behavior policy — the same "seed →
+        // shared resolve" composition production and tests both call
+        // (see `resolveCommandClickWrappedCandidate`'s own doc):
+        // `purpose: .click` is fixed there, not repeated inline here, so
+        // reverting it (or dropping `metrics.columns`) breaks that
+        // function's own tests rather than silently changing behavior
+        // only this call site exercises.
+        guard let candidate = Self.resolveCommandClickWrappedCandidate(
+            resolver: resolver, seed: seed, rows: snapshot.lines, clickedIndex: cell.row,
+            columns: Int(metrics.columns), cwd: cwd
         ) else {
             // Shape-only diagnostic (never raw row/token/fragment text) —
             // structured fields first, `cwd` last, same redaction reason

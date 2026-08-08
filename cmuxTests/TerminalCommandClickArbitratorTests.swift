@@ -189,4 +189,84 @@ struct TerminalCommandClickArbitratorTests {
         )
         #expect(fromTopRowClick == fromBottomRowClickThatGhosttyPartiallyMatched)
     }
+
+    // MARK: - review B4: production-shared click composition
+
+    // review §B4 — `GhosttyNSView.resolveCommandClickWrappedCandidate`
+    // is the EXACT "seed → shared resolve" step
+    // `prepareCommandClickContext` calls (with `purpose: .click` fixed
+    // inside it, not passed in) — not a hand-rewritten resolver call
+    // that merely resembles production's. This pins that dropping
+    // `gridColumns` (routing a stale/placeholder column count through)
+    // or reverting the shared entry to the legacy overload would defeat
+    // the fullness guard exactly the way B1's regression did.
+    @Test("The shared click composition never falls back for a fullness-rejected, all-ASCII coincidental match")
+    func sharedClickCompositionRejectsAFullnessRejectedCandidate() throws {
+        let cwd = "/tmp"
+        // `notes/report` (unlike a bare `short`) already contains `/`,
+        // so the leading-piece-shape guard alone would happily pass this
+        // — fullness is the ONLY guard standing between this and the
+        // coincidental match, isolating exactly what a dropped/wrong
+        // `gridColumns` would defeat.
+        let clickedRow = "notes/report"
+        let nextRow = ".md"
+        let coincidental = "/tmp/notes/report.md"
+        let resolver = TerminalPathResolver(fileExists: { $0 == coincidental })
+        let rows = [clickedRow, nextRow]
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+
+        // The real grid width (80) — `notes/report` is nowhere near the
+        // strict right edge, so this must stay nil.
+        #expect(
+            GhosttyNSView.resolveCommandClickWrappedCandidate(
+                resolver: resolver, seed: seed, rows: rows, clickedIndex: 0, columns: 80, cwd: cwd
+            ) == nil
+        )
+        // `columns: 1` — the exact placeholder value
+        // `clearExternalHoverCandidate`'s withdrawal request uses
+        // elsewhere in this file (never real grid geometry). If the app
+        // call site ever accidentally routed a stale/placeholder column
+        // count into THIS composition instead of the real
+        // `metrics.columns`, the fullness guard would be defeated (any
+        // single non-whitespace character trivially "reaches" a
+        // 1-column edge) and the coincidental match would wrongly open —
+        // this is what this test would catch.
+        #expect(
+            GhosttyNSView.resolveCommandClickWrappedCandidate(
+                resolver: resolver, seed: seed, rows: rows, clickedIndex: 0, columns: 1, cwd: cwd
+            )?.path == coincidental
+        )
+    }
+
+    // review §B4 closing requirement — connects this composition's
+    // OUTPUT to the existing arbitrator tests above: a candidate this
+    // function resolves, wrapped in `.prepared` exactly as
+    // `prepareCommandClickContext` does, opens exactly once through the
+    // SAME `releaseAction` this whole suite already exercises. Read
+    // ordering (`prepareCommandClickContext` runs before
+    // `ghostty_surface_mouse_button(RELEASE)`, per
+    // `performCommandClickRelease`'s own doc) is a source-level property
+    // of that unchanged method, not something this pure-value test can
+    // execute directly.
+    @Test("A candidate this composition resolves opens exactly once through the existing releaseAction")
+    func sharedClickCompositionConnectsToReleaseActionOpenExactlyOnce() throws {
+        let cwd = "/tmp"
+        let previousRow = "/Users/dev/project/"
+        let clickedRow = "notes/2026-report.md"
+        let existingFile = previousRow + clickedRow
+        let resolver = TerminalPathResolver(fileExists: { $0 == existingFile })
+        let rows = [previousRow, clickedRow]
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+
+        let candidate = try #require(GhosttyNSView.resolveCommandClickWrappedCandidate(
+            resolver: resolver, seed: seed, rows: rows, clickedIndex: 1, columns: previousRow.count, cwd: cwd
+        ))
+        #expect(candidate.path == existingFile)
+        #expect(
+            TerminalCommandClickArbitrator.releaseAction(
+                finalState: .prepared(candidate),
+                ghosttyConsumed: false
+            ) == .openWrappedCandidate(candidate)
+        )
+    }
 }
