@@ -165,6 +165,30 @@ public struct TerminalWrappedPathSeed: Sendable {
 /// clicked row's own viewport row to `rowOffsetFromClicked` — this type
 /// intentionally carries no absolute row itself, since that would require
 /// re-deriving it correctly at every call site instead of once.
+/// design-next-round-bundle-8810.md §1 — whether (B) ExternalHover's cell
+/// columns for a resolved candidate could be computed at all. A non-ASCII
+/// adjacent row makes `column` a terminal-cell index that no longer lines
+/// up with `String` character indices (the same reason every ASCII guard
+/// in `String+TerminalPathTokens.swift` exists), so a candidate resolved
+/// through that row's fragment TEXT alone (``String/trailingContinuationFragmentText()``,
+/// the click-only fallback) has real path/match-key data but no column
+/// range to underline. This type makes that "unknown," not "wrong" or
+/// "silently absent": a caller must not guess a column range, and must not
+/// treat this the same as `.available([])` (which means "no spans, e.g. a
+/// resolution constructed directly rather than through the wrap-resolver
+/// paths" — a different, always-safe-to-ignore case).
+///
+/// (B) ExternalHover fails closed on `.unavailableNonASCIIRow` — no
+/// candidate is shown, rather than one with a wrong or missing underline —
+/// while click still opens the resolved path (its correctness never
+/// depended on columns at all).
+public enum TerminalWrappedCellSpans: Sendable, Equatable {
+    case available([TerminalWrappedPathCellSpan])
+    /// The resolution joined through at least one non-ASCII row via
+    /// text-only extraction — see this type's own doc.
+    case unavailableNonASCIIRow
+}
+
 public struct TerminalWrappedPathCellSpan: Sendable, Equatable {
     public let rowOffsetFromClicked: Int
     /// Inclusive start column.
@@ -226,17 +250,23 @@ public struct TerminalWrappedPathResolution: Sendable, Equatable {
 
     /// (B) ExternalHover — the clicked token's span plus the winning
     /// direction's adjacent-row fragment span, for underlining without
-    /// re-tokenizing. Exactly 2 entries when resolved through
-    /// ``TerminalPathResolver/resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)``;
-    /// empty for a `TerminalWrappedPathResolution` constructed directly
-    /// (e.g. in existing click-arbitrator tests that only need `path`/
-    /// `nativeMatchKeys`).
-    public let cellSpans: [TerminalWrappedPathCellSpan]
+    /// re-tokenizing. `.available` with exactly 2 entries when resolved
+    /// through
+    /// ``TerminalPathResolver/resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)``
+    /// via the guarded, column-range extractors; `.available([])` for a
+    /// `TerminalWrappedPathResolution` constructed directly (e.g. in
+    /// existing click-arbitrator tests that only need `path`/
+    /// `nativeMatchKeys`); `.unavailableNonASCIIRow` when the resolution
+    /// instead joined through ``String/trailingContinuationFragmentText()``'s
+    /// text-only, click-only fallback (design-next-round-bundle-8810.md
+    /// §1) — see ``TerminalWrappedCellSpans``'s own doc for what a caller
+    /// must do with that case.
+    public let cellSpans: TerminalWrappedCellSpans
 
     public init(
         path: String,
         nativeMatchKeys: [String],
-        cellSpans: [TerminalWrappedPathCellSpan] = []
+        cellSpans: TerminalWrappedCellSpans = .available([])
     ) {
         self.path = path
         self.nativeMatchKeys = nativeMatchKeys
@@ -828,7 +858,7 @@ public struct TerminalPathResolver: Sendable {
         return .succeeded(TerminalWrappedPathResolution(
             path: standardizedPath,
             nativeMatchKeys: matchKeys,
-            cellSpans: cellSpans
+            cellSpans: .available(cellSpans)
         ))
     }
 
@@ -1071,7 +1101,9 @@ public struct TerminalPathResolver: Sendable {
         }
         let keys = nativeMatchKeys(range: winner.range, pieces: winner.pieces.map(\.text), clickedIndex: clickedIndex)
         return (
-            TerminalWrappedPathResolution(path: winner.standardizedPath, nativeMatchKeys: keys, cellSpans: cellSpans),
+            TerminalWrappedPathResolution(
+                path: winner.standardizedPath, nativeMatchKeys: keys, cellSpans: .available(cellSpans)
+            ),
             successes.count
         )
     }

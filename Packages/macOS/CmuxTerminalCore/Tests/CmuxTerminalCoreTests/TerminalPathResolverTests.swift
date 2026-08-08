@@ -2,6 +2,21 @@ import Foundation
 import Testing
 import CmuxTerminalCore
 
+// Two `.unavailableNonASCIIRow` values compare `==` to each other, so a
+// bare `cellSpans == cellSpans` equality check can't tell "both sides
+// really did compute available columns" apart from "both sides gave up in
+// the same way" — exactly the regression this would silently mask for an
+// ASCII-only fixture that should never hit the text-only fallback at all.
+private func expectAvailableCellSpans(
+    _ cellSpans: TerminalWrappedCellSpans,
+    sourceLocation: SourceLocation = #_sourceLocation
+) {
+    guard case .available = cellSpans else {
+        Issue.record("Expected .available cellSpans for an ASCII-only fixture, got \(cellSpans)", sourceLocation: sourceLocation)
+        return
+    }
+}
+
 private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Bool {
     // Standardize the fixture set itself too, not just the incoming probe
     // path — `NSString.standardizingPath` strips a trailing `/`
@@ -271,10 +286,10 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         // ("y") is at row offset +1, both at absolute columns matching the
         // real text — never off by one, the exact failure mode a wrong
         // topRow/clickedRow conflation would produce.
-        #expect(candidate.cellSpans == [
+        #expect(candidate.cellSpans == .available([
             TerminalWrappedPathCellSpan(rowOffsetFromClicked: 0, startColumn: 0, endColumn: clickedRow.count),
             TerminalWrappedPathCellSpan(rowOffsetFromClicked: 1, startColumn: 0, endColumn: 1),
-        ])
+        ]))
     }
 
     @Test func previousDirectionJoinsTrailingFragmentOfRowAbove() throws {
@@ -302,10 +317,10 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         // offset -1 (the row ABOVE the clicked row) — this is exactly the
         // direction review Blocking 6 flagged as at risk of a 1-row
         // conflation with `topRow`/the snapshot scope's own origin.
-        #expect(candidate.cellSpans == [
+        #expect(candidate.cellSpans == .available([
             TerminalWrappedPathCellSpan(rowOffsetFromClicked: 0, startColumn: 0, endColumn: clickedRow.count),
             TerminalWrappedPathCellSpan(rowOffsetFromClicked: -1, startColumn: 0, endColumn: previousRow.count),
-        ])
+        ]))
     }
 
     @Test func rowLocalResolutionTakesPriorityOverWrapDetection() {
@@ -994,7 +1009,11 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
             _ candidate: TerminalWrappedPathResolution,
             clickedAbsoluteRow: Int
         ) -> Set<[Int]> {
-            Set(candidate.cellSpans.map { span in
+            guard case .available(let spans) = candidate.cellSpans else {
+                Issue.record("Expected .available cellSpans for an ASCII-only fixture")
+                return []
+            }
+            return Set(spans.map { span in
                 [clickedAbsoluteRow + span.rowOffsetFromClicked, span.startColumn, span.endColumn]
             })
         }
@@ -1221,6 +1240,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         #expect(hoverCandidate.path == releaseCandidate.path)
         #expect(hoverCandidate.nativeMatchKeys == releaseCandidate.nativeMatchKeys)
         #expect(hoverCandidate.cellSpans == releaseCandidate.cellSpans)
+        expectAvailableCellSpans(hoverCandidate.cellSpans)
         #expect(hoverCandidate.path == joinedFile)
     }
 }
@@ -1258,6 +1278,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
         #expect(viaGeometry.path == legacy.path)
         #expect(viaGeometry.cellSpans == legacy.cellSpans)
+        expectAvailableCellSpans(legacy.cellSpans)
         #expect(viaGeometry.nativeMatchKeys == legacy.nativeMatchKeys)
     }
 
@@ -1280,6 +1301,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
         #expect(viaGeometry.path == legacy.path)
         #expect(viaGeometry.cellSpans == legacy.cellSpans)
+        expectAvailableCellSpans(legacy.cellSpans)
         #expect(viaGeometry.nativeMatchKeys == legacy.nativeMatchKeys)
     }
 
@@ -1304,6 +1326,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
         #expect(leadingViaGeometry.path == leadingLegacy.path)
         #expect(leadingViaGeometry.cellSpans == leadingLegacy.cellSpans)
+        expectAvailableCellSpans(leadingLegacy.cellSpans)
         #expect(leadingViaGeometry.nativeMatchKeys == leadingLegacy.nativeMatchKeys)
 
         let continuationSeed = try #require(resolver.wrappedPathSeed(in: continuationRow, column: 0, cwd: cwd))
@@ -1320,6 +1343,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
         #expect(continuationViaGeometry.path == continuationLegacy.path)
         #expect(continuationViaGeometry.cellSpans == continuationLegacy.cellSpans)
+        expectAvailableCellSpans(continuationLegacy.cellSpans)
         #expect(continuationViaGeometry.nativeMatchKeys == continuationLegacy.nativeMatchKeys)
     }
 
@@ -1382,6 +1406,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
         #expect(leadingViaGeometry.path == leadingLegacy.path)
         #expect(leadingViaGeometry.cellSpans == leadingLegacy.cellSpans)
+        expectAvailableCellSpans(leadingLegacy.cellSpans)
         #expect(leadingViaGeometry.nativeMatchKeys == leadingLegacy.nativeMatchKeys)
 
         let continuationSeed = try #require(resolver.wrappedPathSeed(in: continuationRow, column: 0, cwd: cwd))
@@ -1398,6 +1423,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
         #expect(continuationViaGeometry.path == continuationLegacy.path)
         #expect(continuationViaGeometry.cellSpans == continuationLegacy.cellSpans)
+        expectAvailableCellSpans(continuationLegacy.cellSpans)
         #expect(continuationViaGeometry.nativeMatchKeys == continuationLegacy.nativeMatchKeys)
     }
 
@@ -1465,6 +1491,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         )
         #expect(viaGeometry.path == legacy.path)
         #expect(viaGeometry.cellSpans == legacy.cellSpans)
+        expectAvailableCellSpans(legacy.cellSpans)
         #expect(viaGeometry.nativeMatchKeys == legacy.nativeMatchKeys)
     }
 }
