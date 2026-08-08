@@ -1225,6 +1225,250 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
     }
 }
 
+// final-spec-scope-expansion-8810.md §10/§14 — bug A's 10 fixtures above
+// (`TerminalSlashSeamContinuationTests`), each re-run through the
+// geometry-aware, window-based overload and checked against the SAME
+// legacy (non-geometry) result: identical `path`/`cellSpans`/
+// `nativeMatchKeys` when a candidate resolves, identical `nil` when it
+// doesn't. This is final-spec §10's actual compatibility guarantee — a
+// fixture that only stays green through `geometry: nil` would never catch
+// a regression in the geometry-aware path production eventually adopts.
+// Fixture #8 (`rowLocalRegularFileHitIsNeverOverriddenByAnAdjacentRow`)
+// only exercises `wrappedPathSeed` (never reaches `resolveWrappedCandidate`
+// at all), so there is nothing to parameterize — 9 of the 10 apply here.
+@Suite struct TerminalSlashSeamGeometryParityTests {
+    private let geometry = TerminalWrapGeometry(fullnessTolerance: 0)
+
+    // 1. continuationSideClickJoinsThroughAnExistingDirectoryFragment
+    @Test func fixture1ContinuationSideClickAgreesWithLegacy() throws {
+        let cwd = "/tmp"
+        let previousRow = "/Users/dev/project/research/docs/"
+        let clickedRow = "notes/report.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([previousRow, previousRow + clickedRow]))
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+
+        let legacy = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nil, cwd: cwd)
+        )
+        let window = try #require(
+            TerminalPhysicalRowWindow(rows: [previousRow, clickedRow], clickedIndex: 1, columns: previousRow.count)
+        )
+        let viaGeometry = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, window: window, cwd: cwd, geometry: geometry)
+        )
+        #expect(viaGeometry.path == legacy.path)
+        #expect(viaGeometry.cellSpans == legacy.cellSpans)
+        #expect(viaGeometry.nativeMatchKeys == legacy.nativeMatchKeys)
+    }
+
+    // 2. leadingSideClickJoinsThroughARowLocalDirectoryHit
+    @Test func fixture2LeadingSideClickAgreesWithLegacy() throws {
+        let cwd = "/tmp"
+        let clickedRow = "/Users/dev/project/research/docs/"
+        let nextRow = "notes/report.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([clickedRow, clickedRow + nextRow]))
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 5, cwd: cwd))
+
+        let legacy = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: nil, nextRow: nextRow, cwd: cwd)
+        )
+        let window = try #require(
+            TerminalPhysicalRowWindow(rows: [clickedRow, nextRow], clickedIndex: 0, columns: clickedRow.count)
+        )
+        let viaGeometry = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, window: window, cwd: cwd, geometry: geometry)
+        )
+        #expect(viaGeometry.path == legacy.path)
+        #expect(viaGeometry.cellSpans == legacy.cellSpans)
+        #expect(viaGeometry.nativeMatchKeys == legacy.nativeMatchKeys)
+    }
+
+    // 3. bothRowsResolveToTheSameFullPathWithSymmetricCellSpans
+    @Test func fixture3BothClickedRowsAgreeWithLegacy() throws {
+        let cwd = "/tmp"
+        let directoryRow = "/Users/dev/project/research/docs/"
+        let continuationRow = "notes/report.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([directoryRow, directoryRow + continuationRow]))
+        let window = try #require(
+            TerminalPhysicalRowWindow(
+                rows: [directoryRow, continuationRow], clickedIndex: 0, columns: directoryRow.count
+            )
+        )
+
+        let leadingSeed = try #require(resolver.wrappedPathSeed(in: directoryRow, column: 0, cwd: cwd))
+        let leadingLegacy = try #require(
+            resolver.resolveWrappedCandidate(seed: leadingSeed, previousRow: nil, nextRow: continuationRow, cwd: cwd)
+        )
+        let leadingViaGeometry = try #require(
+            resolver.resolveWrappedCandidate(seed: leadingSeed, window: window, cwd: cwd, geometry: geometry)
+        )
+        #expect(leadingViaGeometry.path == leadingLegacy.path)
+        #expect(leadingViaGeometry.cellSpans == leadingLegacy.cellSpans)
+        #expect(leadingViaGeometry.nativeMatchKeys == leadingLegacy.nativeMatchKeys)
+
+        let continuationSeed = try #require(resolver.wrappedPathSeed(in: continuationRow, column: 0, cwd: cwd))
+        let continuationWindow = try #require(
+            TerminalPhysicalRowWindow(
+                rows: [directoryRow, continuationRow], clickedIndex: 1, columns: directoryRow.count
+            )
+        )
+        let continuationLegacy = try #require(
+            resolver.resolveWrappedCandidate(seed: continuationSeed, previousRow: directoryRow, nextRow: nil, cwd: cwd)
+        )
+        let continuationViaGeometry = try #require(
+            resolver.resolveWrappedCandidate(seed: continuationSeed, window: continuationWindow, cwd: cwd, geometry: geometry)
+        )
+        #expect(continuationViaGeometry.path == continuationLegacy.path)
+        #expect(continuationViaGeometry.cellSpans == continuationLegacy.cellSpans)
+        #expect(continuationViaGeometry.nativeMatchKeys == continuationLegacy.nativeMatchKeys)
+    }
+
+    // 4. nonSlashDirectoryFragmentIsStillRejectedByFragmentAloneExists
+    @Test func fixture4NonSlashFragmentStaysNilViaGeometryToo() throws {
+        let cwd = "/tmp"
+        let previousRow = "/Users/dev/project/docs"
+        let clickedRow = "report.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([previousRow]))
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+
+        #expect(resolver.resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nil, cwd: cwd) == nil)
+        let window = try #require(
+            TerminalPhysicalRowWindow(rows: [previousRow, clickedRow], clickedIndex: 1, columns: previousRow.count)
+        )
+        #expect(resolver.resolveWrappedCandidate(seed: seed, window: window, cwd: cwd, geometry: geometry) == nil)
+    }
+
+    // 5. indentedContinuationAfterSlashSeamDoesNotJoin
+    @Test func fixture5IndentedContinuationStaysNilViaGeometryToo() throws {
+        let cwd = "/tmp"
+        let previousRow = "/Users/dev/project/research/docs/"
+        let indentedClickedRow = "    notes/report.md"
+        let joinedFile = previousRow + "notes/report.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([previousRow, joinedFile]))
+        let seed = try #require(resolver.wrappedPathSeed(in: indentedClickedRow, column: 4, cwd: cwd))
+
+        #expect(
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nil, cwd: cwd) == nil
+        )
+        let window = try #require(
+            TerminalPhysicalRowWindow(
+                rows: [previousRow, indentedClickedRow], clickedIndex: 1, columns: previousRow.count
+            )
+        )
+        #expect(resolver.resolveWrappedCandidate(seed: seed, window: window, cwd: cwd, geometry: geometry) == nil)
+    }
+
+    // 6. bareRelativeDogfoodRowsResolveFromEitherRow (leading/continuation
+    // resolves only — the labeled-clicked-row sub-case is covered
+    // qualitatively elsewhere and isn't re-checked here).
+    @Test func fixture6BareRelativeDogfoodRowsAgreeWithLegacy() throws {
+        let cwd = "/Users/yosuke/workspace/github.com/TMLlaboratory/s-code"
+        let leadingRow = "research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floo"
+        let continuationRow = "r.md"
+        let joinedFile = cwd + "/" + leadingRow + continuationRow
+        let resolver = TerminalPathResolver(fileExists: existsIn([joinedFile]))
+        let window = try #require(
+            TerminalPhysicalRowWindow(rows: [leadingRow, continuationRow], clickedIndex: 0, columns: leadingRow.count)
+        )
+
+        let leadingSeed = try #require(resolver.wrappedPathSeed(in: leadingRow, column: 0, cwd: cwd))
+        let leadingLegacy = try #require(
+            resolver.resolveWrappedCandidate(
+                seed: leadingSeed, previousRow: "unrelated/xyz", nextRow: continuationRow, cwd: cwd
+            )
+        )
+        let leadingViaGeometry = try #require(
+            resolver.resolveWrappedCandidate(seed: leadingSeed, window: window, cwd: cwd, geometry: geometry)
+        )
+        #expect(leadingViaGeometry.path == leadingLegacy.path)
+        #expect(leadingViaGeometry.cellSpans == leadingLegacy.cellSpans)
+        #expect(leadingViaGeometry.nativeMatchKeys == leadingLegacy.nativeMatchKeys)
+
+        let continuationSeed = try #require(resolver.wrappedPathSeed(in: continuationRow, column: 0, cwd: cwd))
+        let continuationWindow = try #require(
+            TerminalPhysicalRowWindow(rows: [leadingRow, continuationRow], clickedIndex: 1, columns: leadingRow.count)
+        )
+        let continuationLegacy = try #require(
+            resolver.resolveWrappedCandidate(
+                seed: continuationSeed, previousRow: leadingRow, nextRow: "unrelated/xyz", cwd: cwd
+            )
+        )
+        let continuationViaGeometry = try #require(
+            resolver.resolveWrappedCandidate(seed: continuationSeed, window: continuationWindow, cwd: cwd, geometry: geometry)
+        )
+        #expect(continuationViaGeometry.path == continuationLegacy.path)
+        #expect(continuationViaGeometry.cellSpans == continuationLegacy.cellSpans)
+        #expect(continuationViaGeometry.nativeMatchKeys == continuationLegacy.nativeMatchKeys)
+    }
+
+    // 7. bareRelativeFixtureStaysNilForWrongCwdRemoteNonASCIIAndAmbiguity
+    // (wrong-cwd and no-cwd sub-cases only).
+    @Test func fixture7WrongCwdAndNoCwdStayNilViaGeometryToo() throws {
+        let realCwd = "/Users/dev/project"
+        let leadingRow = "research/docs/notes/report"
+        let continuationRow = ".md"
+        let joinedFile = realCwd + "/" + leadingRow + continuationRow
+        let resolver = TerminalPathResolver(fileExists: existsIn([joinedFile]))
+        let seed = try #require(resolver.wrappedPathSeed(in: leadingRow, column: 0, cwd: realCwd))
+        let window = try #require(
+            TerminalPhysicalRowWindow(rows: [leadingRow, continuationRow], clickedIndex: 0, columns: leadingRow.count)
+        )
+
+        for wrongCwd in ["/Users/dev/other-project", ""] {
+            #expect(
+                resolver.resolveWrappedCandidate(
+                    seed: seed, previousRow: nil, nextRow: continuationRow, cwd: wrongCwd
+                ) == nil
+            )
+            #expect(
+                resolver.resolveWrappedCandidate(seed: seed, window: window, cwd: wrongCwd, geometry: geometry) == nil
+            )
+        }
+    }
+
+    // 9. existingRegularFileFragmentIsStillRejectedOutsideTheSlashSeam
+    @Test func fixture9ExistingRegularFileFragmentStaysNilViaGeometryToo() throws {
+        let cwd = "/tmp"
+        let existingFragmentFile = "/tmp/existing.txt"
+        let clickedRow = "tail.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([existingFragmentFile]))
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+
+        #expect(
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: existingFragmentFile, nextRow: nil, cwd: cwd)
+                == nil
+        )
+        let window = try #require(
+            TerminalPhysicalRowWindow(
+                rows: [existingFragmentFile, clickedRow], clickedIndex: 1, columns: existingFragmentFile.count
+            )
+        )
+        #expect(resolver.resolveWrappedCandidate(seed: seed, window: window, cwd: cwd, geometry: geometry) == nil)
+    }
+
+    // 10. slashSeamCandidateResolvesIdenticallyAndOnceEachTimeForHoverThenClickCommit
+    @Test func fixture10HoverThenClickCommitAgreesWithLegacy() throws {
+        let cwd = "/tmp"
+        let previousRow = "/Users/dev/project/research/docs/"
+        let clickedRow = "notes/report.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([previousRow, previousRow + clickedRow]))
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
+
+        let legacy = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nil, cwd: cwd)
+        )
+        let window = try #require(
+            TerminalPhysicalRowWindow(rows: [previousRow, clickedRow], clickedIndex: 1, columns: previousRow.count)
+        )
+        let viaGeometry = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, window: window, cwd: cwd, geometry: geometry)
+        )
+        #expect(viaGeometry.path == legacy.path)
+        #expect(viaGeometry.cellSpans == legacy.cellSpans)
+        #expect(viaGeometry.nativeMatchKeys == legacy.nativeMatchKeys)
+    }
+}
+
 // Physical-row splitting for `ghostty_surface_read_text_physical_rows`
 // output (see `readPhysicalViewportSnapshot` in `GhosttyTerminalView.swift`).
 // The API's contract is only "doesn't unwrap soft-wrap boundaries," not a

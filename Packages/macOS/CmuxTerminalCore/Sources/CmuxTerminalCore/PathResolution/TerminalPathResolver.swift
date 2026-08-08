@@ -145,11 +145,19 @@ public struct TerminalWrappedPathSeed: Sendable {
 }
 
 /// (B) ExternalHover — one cell span to underline, relative to the clicked
-/// row. Exactly two are ever produced for a resolved wrapped-path
-/// candidate: the clicked token's own span (`rowOffsetFromClicked == 0`)
-/// and the winning direction's adjacent-row fragment span
-/// (`rowOffsetFromClicked == -1` for `.previous`, `+1` for `.next`) — never
-/// a rejected direction's span, matching
+/// row. Through the 2-row
+/// ``TerminalPathResolver/resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)``
+/// overload, exactly two are ever produced: the clicked token's own span
+/// (`rowOffsetFromClicked == 0`) and the winning direction's adjacent-row
+/// fragment span (`rowOffsetFromClicked == -1` for `.previous`, `+1` for
+/// `.next`). Through the geometry-aware, window-based
+/// ``TerminalPathResolver/resolveWrappedCandidate(seed:window:cwd:geometry:)``
+/// overload, one entry is produced per row in the winning contiguous span
+/// (final-spec-scope-expansion-8810.md §4) — up to ``TerminalWrapGeometry``'s
+/// `maxWrappedRows` (4) — clicked row first, then the rest in ascending
+/// row order, which degenerates to the exact 2-entry, 2-row shape above
+/// when the winning span happens to be 2 rows wide. Never a rejected
+/// span's entries, matching
 /// ``TerminalWrappedPathResolution/nativeMatchKeys``'s same winning-only
 /// rule.
 ///
@@ -179,20 +187,30 @@ public struct TerminalWrappedPathCellSpan: Sendable, Equatable {
 public struct TerminalWrappedPathResolution: Sendable, Equatable {
     /// The existing standardized file-system path to open.
     public let path: String
-    /// Ordered, deduplicated, at most 3 exact-match keys for correlating
-    /// this candidate against a native Ghostty `open_url` callback for the
-    /// same click:
+    /// Ordered, deduplicated exact-match keys for correlating this
+    /// candidate against a native Ghostty `open_url` callback for the same
+    /// click.
+    ///
+    /// Through the 2-row `resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)`
+    /// overload, at most 3:
     ///
     /// 1. The raw, fully joined candidate text (clicked token and adjacent
     ///    fragment concatenated in the order used to build ``path``).
     /// 2. The clicked row's raw fragment (the token alone).
     /// 3. The winning direction's adjacent row's raw fragment alone.
     ///
-    /// Only the *winning* direction's constituents are ever included —
-    /// never a rejected direction's fragment, which would widen the set of
+    /// Through the geometry-aware `resolveWrappedCandidate(seed:window:cwd:geometry:)`
+    /// overload, at most 8 (final-spec-scope-expansion-8810.md §6): every
+    /// clicked-row-containing contiguous subchain of the winning span, plus
+    /// the clicked row's immediate neighbors, in that stable order — which
+    /// degenerates to the exact 3-key set/order above when the winning
+    /// span happens to be 2 rows wide.
+    ///
+    /// Only the *winning* span/direction's constituents are ever included —
+    /// never a rejected one's fragment, which would widen the set of
     /// native text this candidate can claim beyond what this click actually
     /// resolved. Empty entries are dropped and duplicates collapsed, so the
-    /// array can have fewer than 3 entries.
+    /// array can have fewer entries than the cap.
     ///
     /// "Raw" means the terminal-visible representation Ghostty's own
     /// callback reports — not a filesystem-oriented path (no quote
@@ -500,34 +518,52 @@ public struct TerminalPathResolver: Sendable {
         evaluateWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd).candidate
     }
 
-    /// impl-scope-expansion-8810-test-only
-    /// (final-spec-scope-expansion-8810.md §1/§10) — the geometry-aware
-    /// entry point the multi-row contiguous-span evaluator and mirror-
-    /// slash-seam predicate will use once implemented. **This pass
-    /// deliberately ignores `geometry` and falls back to the existing
-    /// adjacent-row-only behavior** — the contiguous-span evaluator,
-    /// mirror-slash-seam predicate, and `TerminalRowLocalDisposition`
-    /// wiring are gated on issue #8810 bug B's real-machine root-cause
-    /// confirmation (final-spec §12's implementation order) and land in a
-    /// later pass. Until then, `geometry: nil` and any other geometry
-    /// value produce IDENTICAL results through this overload — the
-    /// required tests for the deferred multi-row/mirror-seam behavior are
-    /// therefore expected to fail here (asserting on behavior this
-    /// overload doesn't implement yet), not to pass.
+    /// final-spec-scope-expansion-8810.md §2/§4-§10 — the geometry-aware,
+    /// multi-row entry point. Unlike
+    /// ``resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)``, this
+    /// takes a whole ``TerminalPhysicalRowWindow`` (not just the two rows
+    /// immediately adjacent to the clicked one) — the contiguous-span
+    /// evaluator needs to see every row a candidate might span (up to
+    /// ``maxWrappedRows``), which a single `previousRow`/`nextRow` pair
+    /// structurally cannot carry.
     ///
-    /// final-spec §10's compatibility contract ("`geometry: nil` →
-    /// legacy") is satisfied trivially in this pass, since geometry is
-    /// ignored outright; it becomes a REAL, tested distinction once the
-    /// evaluator lands.
+    /// final-spec §10's compatibility contract: `geometry: nil` falls
+    /// back to the EXACT adjacent-row-only behavior of
+    /// ``resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)`` (sourcing
+    /// `previousRow`/`nextRow` from the window's immediate neighbors) —
+    /// never the multi-row evaluator. A non-`nil` geometry activates the
+    /// contiguous-span evaluator (final-spec §4), the mirror-slash-seam
+    /// boundary predicate (§5), and the cap-8 `nativeMatchKeys` ordering
+    /// (§6).
+    ///
+    /// - Parameters:
+    ///   - seed: The seed returned by ``wrappedPathSeed(in:column:cwd:)``,
+    ///     tokenized from `window.rows[window.clickedIndex]`.
+    ///   - window: The physical rows around the click, with `window`
+    ///     being the sole owner of the grid's column count.
+    ///   - cwd: The surface's working directory.
+    ///   - geometry: The fullness-guard tunable; `nil` for legacy
+    ///     adjacent-row-only behavior.
+    /// - Returns: The resolved candidate when exactly one contiguous span
+    ///   dominates every other successful span; `nil` when zero spans
+    ///   succeed, or when multiple succeed without one containing all the
+    ///   others (final-spec §4.3).
     public func resolveWrappedCandidate(
         seed: TerminalWrappedPathSeed,
-        previousRow: String?,
-        nextRow: String?,
+        window: TerminalPhysicalRowWindow,
         cwd: String,
         geometry: TerminalWrapGeometry?
     ) -> TerminalWrappedPathResolution? {
-        _ = geometry
-        return resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd)
+        guard let geometry else {
+            let previousRow = window.clickedIndex > 0 ? window.rows[window.clickedIndex - 1] : nil
+            let nextRow = window.clickedIndex + 1 < window.rows.count ? window.rows[window.clickedIndex + 1] : nil
+            return resolveWrappedCandidate(seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd)
+        }
+        // final-spec §2.2: `tolerance >= columns` is checked here, the one
+        // place both a window (with `columns`) and a geometry are
+        // available together.
+        guard geometry.fullnessTolerance < window.columns else { return nil }
+        return evaluateContiguousSpans(seed: seed, window: window, cwd: cwd, geometry: geometry).candidate
     }
 
     /// Runs the same independent-per-direction resolution as
@@ -813,5 +849,276 @@ public struct TerminalPathResolver: Sendable {
         }
         let standardized = (candidatePath as NSString).standardizingPath
         return fileExists(standardized) ? standardized : nil
+    }
+
+    // MARK: - final-spec-scope-expansion-8810.md §4-§8 — contiguous-span evaluator
+
+    /// Maximum physical rows a single wrapped-path candidate may span.
+    /// final-spec §7: the search's primary guard is fullness (every
+    /// internal boundary must reach the strict right edge); this is a
+    /// runaway backstop, not the main defense.
+    private static let maxWrappedRows = 4
+    /// Maximum joined-candidate length, in UTF-8 BYTES (never `Character`
+    /// or terminal-cell count — final-spec §7 is explicit that those units
+    /// must not be conflated here).
+    private static let maxWrappedCandidateBytes = 2048
+
+    /// One row's contribution to a multi-row span, plus the column range
+    /// it occupies on that physical row (for `cellSpans`).
+    private struct SpanPiece {
+        let text: String
+        let startColumn: Int
+        let endColumn: Int
+    }
+
+    /// A structurally- and existence-guarded span that resolved to a real
+    /// path — a candidate for adoption (final-spec §4.3), not yet the
+    /// final answer.
+    private struct SpanSuccess {
+        let range: ClosedRange<Int>
+        let standardizedPath: String
+        let pieces: [SpanPiece]
+    }
+
+    /// final-spec §4 — enumerates every structurally-eligible contiguous
+    /// row span (length 2...``maxWrappedRows``) containing
+    /// `window.clickedIndex`, evaluates each independently, and adopts the
+    /// unique dominating success (§4.3). `geometry` is always non-`nil`
+    /// here — the `nil` fallback is handled by the caller before this is
+    /// ever reached.
+    private func evaluateContiguousSpans(
+        seed: TerminalWrappedPathSeed,
+        window: TerminalPhysicalRowWindow,
+        cwd: String,
+        geometry: TerminalWrapGeometry
+    ) -> (candidate: TerminalWrappedPathResolution?, spanCount: Int) {
+        let clickedIndex = window.clickedIndex
+        var probeBudget = TerminalWrapProbeBudget()
+        // final-spec §8 rule 2: the SAME raw fragment/candidate probed by
+        // more than one span (e.g. the same `spanStart` fragment reused
+        // across several `spanEnd` choices) is only ever probed once.
+        var probeCache: [String: String?] = [:]
+
+        func probe(_ raw: String) -> String? {
+            if let cached = probeCache[raw] { return cached }
+            guard probeBudget.consume() else { return nil }
+            let result = probeExists(raw, cwd: cwd)
+            probeCache[raw] = result
+            return result
+        }
+
+        // final-spec §5.1: pure, boundary-local — never a property of
+        // which row was clicked (see that section's own "クリック行の属性に
+        // してはいけません" note, which is exactly why this takes two rows
+        // and never the seed/clicked index).
+        func mirrorSlashSeam(upperRow: String, lowerRow: String) -> Bool {
+            guard let lastColumn = upperRow.lastNonWhitespaceColumn,
+                  lastColumn >= window.columns - 1 - geometry.fullnessTolerance else { return false }
+            return lowerRow.first == "/"
+        }
+
+        // final-spec §4.1: the clicked row always contributes `seed.token`
+        // (regardless of whether it also happens to be a span endpoint);
+        // an endpoint that ISN'T the clicked row contributes its
+        // trailing/leading fragment (mirroring the existing 2-row
+        // `.previous`/`.next` extraction); every other row contributes its
+        // whole grid-padding-trimmed content.
+        func piece(at row: Int, spanStart: Int, spanEnd: Int) -> SpanPiece? {
+            if row == clickedIndex {
+                return SpanPiece(text: seed.token, startColumn: seed.tokenStartColumn, endColumn: seed.tokenEndColumn)
+            }
+            if row == spanStart {
+                guard let match = window.rows[row].trailingContinuationFragmentWithRange() else { return nil }
+                return SpanPiece(text: match.fragment, startColumn: match.startColumn, endColumn: match.endColumn)
+            }
+            if row == spanEnd {
+                guard let match = window.rows[row].leadingContinuationFragmentWithRange(
+                    maxIndentation: Self.maxContinuationIndentation
+                ) else { return nil }
+                return SpanPiece(text: match.fragment, startColumn: match.startColumn, endColumn: match.endColumn)
+            }
+            guard let match = window.rows[row].gridPaddingTrimmedWithRange(), match.startColumn == 0 else {
+                // A middle row (fully enclosed by the span on both sides)
+                // that's still INDENTED is exactly the "independent list
+                // item after a directory line" shape final-spec §3.1 and
+                // Ghostty's own `link_wrap.zig` `startsIndependentLink`
+                // fail-close on for the 2-row case — an indented row is
+                // ambiguous with an unrelated sibling line, not proof of
+                // continuation, regardless of how full its neighbors are.
+                return nil
+            }
+            return SpanPiece(text: match.fragment, startColumn: match.startColumn, endColumn: match.endColumn)
+        }
+
+        let minStart = max(0, clickedIndex - (Self.maxWrappedRows - 1))
+        let maxEnd = min(window.rows.count - 1, clickedIndex + (Self.maxWrappedRows - 1))
+
+        var successes: [SpanSuccess] = []
+        for spanStart in minStart...clickedIndex {
+            for spanEnd in clickedIndex...maxEnd {
+                let length = spanEnd - spanStart + 1
+                guard length >= 2, length <= Self.maxWrappedRows else { continue }
+
+                // final-spec §4.2 — fullness on every internal boundary.
+                var fullnessOK = true
+                for boundary in spanStart..<spanEnd {
+                    guard let lastColumn = window.rows[boundary].lastNonWhitespaceColumn,
+                          lastColumn >= window.columns - 1 - geometry.fullnessTolerance else {
+                        fullnessOK = false
+                        break
+                    }
+                }
+                guard fullnessOK else { continue }
+
+                var pieces: [SpanPiece] = []
+                var extractionOK = true
+                for row in spanStart...spanEnd {
+                    guard let piece = piece(at: row, spanStart: spanStart, spanEnd: spanEnd),
+                          piece.text.count <= Self.maxWrappedFragmentLength else {
+                        extractionOK = false
+                        break
+                    }
+                    pieces.append(piece)
+                }
+                guard extractionOK, let leadingPiece = pieces.first, let trailingPiece = pieces.last else { continue }
+
+                // final-spec §5.1/§5.3 — mirror seam is per-boundary, not
+                // per-span; only the boundary immediately after the
+                // leading piece / immediately before the trailing piece
+                // is relevant to THAT piece's own guard bypass.
+                let leadingBoundaryHasMirrorSeam = spanStart < spanEnd &&
+                    mirrorSlashSeam(upperRow: window.rows[spanStart], lowerRow: window.rows[spanStart + 1])
+                let trailingBoundaryHasMirrorSeam = spanEnd > spanStart &&
+                    mirrorSlashSeam(upperRow: window.rows[spanEnd - 1], lowerRow: window.rows[spanEnd])
+
+                // The pre-existing bug A `explicitSlashSeam` bypass
+                // (`resolveSingleDirection`'s own, predating final-spec),
+                // generalized boundary-locally exactly like mirror seam
+                // above: a piece ending with `/` is itself strong-enough
+                // join evidence to bypass fragment-alone-exists at THAT
+                // boundary, provided the row immediately across it is
+                // unindented (`.startColumn == 0`). Bug A's 10 existing
+                // 2-row fixtures rely on this; without it here, their
+                // geometry-aware/legacy parity (final-spec §10) would
+                // break for exactly the fixtures that established it.
+                let leadingBoundaryHasLegacySlashSeam = spanStart < spanEnd &&
+                    leadingPiece.text.hasSuffix("/") && pieces[1].startColumn == 0
+                let trailingBoundaryHasLegacySlashSeam = spanEnd > spanStart &&
+                    pieces[pieces.count - 2].text.hasSuffix("/") && trailingPiece.startColumn == 0
+
+                // final-spec §4.2 — outer endpoint guard: leading piece
+                // must be path-prefix-shaped, unless a boundary bypass
+                // applies (a piece ending with `/` already contains `/`
+                // and would pass this trivially anyway, so this bypass
+                // only ever matters for `fragmentAloneExists` below).
+                guard leadingBoundaryHasMirrorSeam || leadingBoundaryHasLegacySlashSeam
+                    || leadingPiece.text.isWrappedPathPrefixShaped else { continue }
+
+                let candidateRaw = pieces.map(\.text).joined()
+                guard candidateRaw.utf8.count <= Self.maxWrappedCandidateBytes else { continue }
+                guard candidateRaw.isWrappedPathCandidateShaped else { continue }
+
+                // final-spec §8 rule 3 — candidate existence is probed
+                // BEFORE the endpoint fragment-alone probes, so a span
+                // whose joined candidate doesn't exist never spends probes
+                // on fragment-alone checks it can no longer affect.
+                guard let standardizedPath = probe(candidateRaw) else { continue }
+
+                // final-spec §4.2 — fragment-alone-exists applies only to
+                // the two OUTER endpoints, and only when that endpoint
+                // isn't the clicked row itself (§8 rule 1: never re-probe
+                // the clicked token alone) — bypassed at a mirror-seam or
+                // legacy-slash-seam boundary.
+                if spanStart != clickedIndex, !leadingBoundaryHasMirrorSeam, !leadingBoundaryHasLegacySlashSeam,
+                   probe(leadingPiece.text) != nil {
+                    continue
+                }
+                if spanEnd != clickedIndex, !trailingBoundaryHasMirrorSeam, !trailingBoundaryHasLegacySlashSeam,
+                   probe(trailingPiece.text) != nil {
+                    continue
+                }
+
+                successes.append(SpanSuccess(range: spanStart...spanEnd, standardizedPath: standardizedPath, pieces: pieces))
+            }
+        }
+
+        guard !successes.isEmpty else { return (nil, 0) }
+
+        // final-spec §4.3 — the unique span containing every other
+        // success's row range dominates; anything else (including zero
+        // such spans, i.e. genuinely incomparable successes) fails closed.
+        let dominating = successes.filter { candidate in
+            successes.allSatisfy { other in
+                other.range.lowerBound >= candidate.range.lowerBound && other.range.upperBound <= candidate.range.upperBound
+            }
+        }
+        guard dominating.count == 1, let winner = dominating.first else { return (nil, successes.count) }
+
+        // Clicked row's own span first, then the rest in ascending row
+        // order — matches the existing 2-row overload's documented
+        // "clicked token, then adjacent fragment" convention exactly (its
+        // `cellSpans` doc: "clicked-first matches this type's own
+        // narrative elsewhere"), so a multi-row candidate that happens to
+        // degenerate to 2 rows produces byte-for-byte the same order.
+        let orderedOffsets = [clickedIndex] + winner.range.filter { $0 != clickedIndex }
+        let cellSpans = orderedOffsets.map { row -> TerminalWrappedPathCellSpan in
+            let piece = winner.pieces[row - winner.range.lowerBound]
+            return TerminalWrappedPathCellSpan(
+                rowOffsetFromClicked: row - clickedIndex,
+                startColumn: piece.startColumn,
+                endColumn: piece.endColumn
+            )
+        }
+        let keys = nativeMatchKeys(range: winner.range, pieces: winner.pieces.map(\.text), clickedIndex: clickedIndex)
+        return (
+            TerminalWrappedPathResolution(path: winner.standardizedPath, nativeMatchKeys: keys, cellSpans: cellSpans),
+            successes.count
+        )
+    }
+
+    /// final-spec §6 — the winning span's `nativeMatchKeys`: every
+    /// clicked-row-containing contiguous subchain of `[i...j]`, plus the
+    /// clicked row's immediate neighbors, in the exact stable order §6.2
+    /// specifies, normalized/deduplicated/capped at 8.
+    private func nativeMatchKeys(range: ClosedRange<Int>, pieces: [String], clickedIndex: Int) -> [String] {
+        let i = range.lowerBound
+        let j = range.upperBound
+        let c = clickedIndex
+
+        func joined(_ a: Int, _ b: Int) -> String {
+            pieces[(a - i)...(b - i)].joined()
+        }
+
+        var ordered: [(Int, Int)] = [(i, j), (c, c)]
+        if c - 1 >= i { ordered.append((c - 1, c - 1)) }
+        if c + 1 <= j { ordered.append((c + 1, c + 1)) }
+
+        // §6.1 rule 1's full set, minus what's already ordered above,
+        // sorted by length descending then start index ascending (§6.2
+        // rule 5).
+        var remaining: [(Int, Int)] = []
+        for a in i...c {
+            for b in c...j {
+                remaining.append((a, b))
+            }
+        }
+        let alreadyOrdered = Set(ordered.map { "\($0.0)_\($0.1)" })
+        remaining = remaining.filter { !alreadyOrdered.contains("\($0.0)_\($0.1)") }
+        remaining.sort { lhs, rhs in
+            let lhsLength = lhs.1 - lhs.0 + 1
+            let rhsLength = rhs.1 - rhs.0 + 1
+            if lhsLength != rhsLength { return lhsLength > rhsLength }
+            return lhs.0 < rhs.0
+        }
+        ordered.append(contentsOf: remaining)
+
+        var keys: [String] = []
+        for (a, b) in ordered {
+            let key = joined(a, b).normalizedTerminalWrapMatchKey()
+            guard !key.isEmpty, !keys.contains(key) else { continue }
+            keys.append(key)
+            guard keys.count < 8 else { break }
+        }
+        return keys
     }
 }
