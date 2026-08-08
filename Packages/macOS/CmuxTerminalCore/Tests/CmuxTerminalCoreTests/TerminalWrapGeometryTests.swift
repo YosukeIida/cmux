@@ -144,6 +144,37 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         #expect(candidate?.path == joinedTwoRow)
     }
 
+    // design-next-round-bundle-8810.md §1 rule 2 — the click-only
+    // text-only fallback must NEVER activate once a `geometry` value is
+    // in play: `evaluateContiguousSpans` extracts every piece through
+    // the guarded extractors only (never
+    // `String.trailingContinuationFragmentText()`), so this exact
+    // bug-B bullet-prefixed fixture — which DOES resolve through the
+    // legacy 2-row overload (see
+    // `bulletPrefixedPreviousRowResolvesViaTextOnlyOnTheLegacyClickPathNextDirectionUnaffected`
+    // in `TerminalPathResolverTests.swift`) — must stay `nil` through
+    // the geometry-aware, window-based overload.
+    @Test("A non-ASCII previous row's text-only fallback never activates once geometry is supplied")
+    func nonASCIIPreviousRowStaysNilThroughTheGeometryAwareOverloadEvenThoughLegacyResolves() throws {
+        let cwd = "/tmp/bugB"
+        let row30 = "\u{25CF} research/docs/notes/2026-07-31_key_cost_volume_price_and_probab"
+        let row31 = "  ility_floor.md"
+        let row32 = "  research/docs/notes/2026-07-31_scaffold_kl_foundations_and_meas"
+        let mdFile = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
+        let htmlFile = cwd + "/research/docs/notes/2026-07-31_scaffold_kl_foundations_and_measurement_limits.html"
+        let resolver = TerminalPathResolver(fileExists: existsIn([mdFile, htmlFile]))
+        let geometry = TerminalWrapGeometry(fullnessTolerance: 0)
+
+        let seed = try #require(resolver.wrappedPathSeed(in: row31, column: 12, cwd: cwd))
+        // Confirm the legacy 2-row overload DOES resolve this fixture —
+        // otherwise this test would trivially pass for the wrong reason.
+        #expect(resolver.resolveWrappedCandidate(seed: seed, previousRow: row30, nextRow: row32, cwd: cwd)?.path == mdFile)
+
+        let rows = [row30, row31, row32]
+        let window = try #require(TerminalPhysicalRowWindow(rows: rows, clickedIndex: 1, columns: 65))
+        #expect(resolver.resolveWrappedCandidate(seed: seed, window: window, cwd: cwd, geometry: geometry) == nil)
+    }
+
     // MARK: - span / adoption rules
 
     @Test("Exact 3-row and 4-row candidates resolve from a leading, middle, or trailing click")

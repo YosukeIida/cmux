@@ -876,26 +876,36 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         #expect(candidate.path == joinedPath)
     }
 
-    // design-answer-bugB-ascii-guard.md (issue #8810 bug B) — a THIRD live
-    // dogfood shape, structurally identical to the two above except the
-    // previous row is prefixed by Claude Code's own bullet ("●", U+25CF,
-    // non-ASCII). This is not a bug: it's a pinning test for an existing,
-    // intended fail-closed.
-    //
-    // 非ASCII行(例: Claude Codeのbullet "●")に対する .previous 方向のfragment抽出は
-    // 意図的にfail-closed(nil→noFragment)。理由: startColumn/endColumnはterminal-cell
-    // indexであり、非ASCII文字(East Asian Ambiguous幅など)が混在するとcharacter index
-    // とcell indexの対応が崩れるため。cell-awareマッピングが将来実装された場合、この
-    // assertは変化する想定(design裁定 design-answer-bugB-ascii-guard.md参照)。
+    // design-next-round-bundle-8810.md §1 (issue #8810 bug B's actual
+    // resolution) — a THIRD live dogfood shape, structurally identical to
+    // the two above except the previous row is prefixed by Claude Code's
+    // own bullet ("●", U+25CF, non-ASCII). Previously pinned as an
+    // INTENDED fail-closed (design-answer-bugB-ascii-guard.md): the
+    // guarded `trailingContinuationFragmentWithRange()` still returns
+    // `nil` for this row, exactly as before — that guard is untouched.
+    // What changed is `resolveSingleDirection` no longer stops there for
+    // `.previous`: it falls back to
+    // ``String/trailingContinuationFragmentText()``, which needs no
+    // column projection onto this row at all, so it extracts the SAME
+    // trailing fragment text a pure-ASCII row would have yielded. The
+    // result carries `cellSpans = .unavailableNonASCIIRow` (never a
+    // guessed column range) — this is the click-only path (no `geometry`
+    // parameter exists on this legacy 2-row overload at all), so (B)
+    // ExternalHover's own consumption gate (`ExternalHoverWorkService`)
+    // is what keeps this from ever producing a wrong-positioned
+    // underline; this test only proves the resolver's own half.
     //
     // The `.next` direction (row32, pure ASCII) is unaffected and still
-    // succeeds — pinned here too, as proof `leadingPieceNotPathPrefixShaped`
-    // was never relaxed to "fix" the unrelated `.previous` fail-closed.
-    @Test func bulletPrefixedPreviousRowFailsClosedAsIntendedNextDirectionUnaffected() throws {
+    // fails the SAME guard as before — pinned here too, as proof
+    // `leadingPieceNotPathPrefixShaped` was never relaxed and the `.next`
+    // extractor was never touched.
+    @Test func bulletPrefixedPreviousRowResolvesViaTextOnlyOnTheLegacyClickPathNextDirectionUnaffected() throws {
         let cwd = "/tmp/bugB"
         let row30 = "\u{25CF} research/docs/notes/2026-07-31_key_cost_volume_price_and_probab"
         let row31 = "  ility_floor.md"
         let row32 = "  research/docs/notes/2026-07-31_scaffold_kl_foundations_and_meas"
+        let trailingFragment = "research/docs/notes/2026-07-31_key_cost_volume_price_and_probab"
+        let token = "ility_floor.md"
         let mdFile = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
         let htmlFile = cwd + "/research/docs/notes/2026-07-31_scaffold_kl_foundations_and_measurement_limits.html"
         let resolver = TerminalPathResolver(fileExists: existsIn([mdFile, htmlFile]))
@@ -903,9 +913,18 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         let seed = try #require(resolver.wrappedPathSeed(in: row31, column: 12, cwd: cwd))
         let outcomes = resolver.diagnoseWrappedCandidate(seed: seed, previousRow: row30, nextRow: row32, cwd: cwd)
 
-        #expect(outcomes[.previous] == .noFragment)
+        #expect(outcomes[.previous] == .succeeded(TerminalWrappedPathResolution(
+            path: mdFile,
+            nativeMatchKeys: [trailingFragment + token, token, trailingFragment],
+            cellSpans: .unavailableNonASCIIRow
+        )))
         #expect(outcomes[.next] == .leadingPieceNotPathPrefixShaped)
-        #expect(resolver.resolveWrappedCandidate(seed: seed, previousRow: row30, nextRow: row32, cwd: cwd) == nil)
+
+        let candidate = try #require(
+            resolver.resolveWrappedCandidate(seed: seed, previousRow: row30, nextRow: row32, cwd: cwd)
+        )
+        #expect(candidate.path == mdFile)
+        #expect(candidate.cellSpans == .unavailableNonASCIIRow)
     }
 }
 
@@ -1656,19 +1675,27 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         #expect(previousDiagnostic.candidateExists == false)
     }
 
-    @Test func diagnoseCandidateShapeReportsNoFragmentWhenExtractionFails() throws {
+    @Test func diagnoseCandidateShapeReportsNoColumnShapeWhenOnlyTextOnlyExtractionSucceeds() throws {
         let cwd = "/tmp"
         let clickedRow = "notes/report.md"
         let resolver = TerminalPathResolver(fileExists: existsIn([]))
         let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 0, cwd: cwd))
 
-        // A non-ASCII previous row fails fragment extraction outright.
+        // A non-ASCII previous row fails the GUARDED, column-ranged
+        // extraction this shape diagnostic itself uses (unchanged) — but
+        // `resolveSingleDirection`'s own `outcome` (design-next-round-
+        // bundle-8810.md §1) now falls back to text-only extraction, so
+        // it's no longer `.noFragment`: "café" IS a real fragment now,
+        // it just isn't shaped like a path prefix (no `/`, no marker).
+        // `fragmentShape`/the flags past it stay `nil` regardless — this
+        // diagnostic only ever reports COLUMN shape, which text-only
+        // extraction structurally cannot supply.
         let shape = resolver.diagnoseCandidateShape(
             seed: seed, previousRow: "caf\u{e9}", nextRow: nil, cwd: cwd,
             cellRow: 0, cellColumn: 0, gridColumns: 40
         )
         let previousDiagnostic = try #require(shape.directions[.previous])
-        #expect(previousDiagnostic.outcome == .noFragment)
+        #expect(previousDiagnostic.outcome == .leadingPieceNotPathPrefixShaped)
         #expect(previousDiagnostic.fragmentShape == nil)
         #expect(previousDiagnostic.leadingPieceIsPathPrefixShaped == nil)
         #expect(previousDiagnostic.candidateIsPathShaped == nil)
