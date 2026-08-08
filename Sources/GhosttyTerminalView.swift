@@ -7078,6 +7078,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             requestGeneration: hoverEventID,
             cell: ExternalHoverGridCell(row: UInt32(cell.row), column: cell.column),
             viewportRowCount: UInt32(metrics.rows),
+            gridColumns: Int(metrics.columns),
             cwd: cwd,
             mirror: hoverCallbackMirror,
             coordinator: externalHoverOwnerCoordinator,
@@ -7113,6 +7114,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             requestGeneration: hoverEventID,
             cell: ExternalHoverGridCell(row: 0, column: 0),
             viewportRowCount: 1,
+            gridColumns: 1,
             cwd: "",
             mirror: hoverCallbackMirror,
             coordinator: externalHoverOwnerCoordinator,
@@ -7318,7 +7320,8 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         guard let seed = resolver.wrappedPathSeed(
             in: clickedRow,
             column: cell.column,
-            cwd: cwd
+            cwd: cwd,
+            columns: Int(metrics.columns)
         ) else {
             // bug B diagnostics v2 (review-bugB-bare-token-no-slash.md §4)
             // — classify WHY, never changing wrappedPathSeed's own
@@ -7344,33 +7347,29 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             return abort("noSeed row=\(cell.row) column=\(cell.column)")
         }
 
-        let previousRow: String? = seed.directions.contains(.previous) && cell.row > 0
-            ? snapshot.lines[cell.row - 1]
-            : nil
-        let nextRow: String? = seed.directions.contains(.next) && cell.row + 1 < snapshot.lines.count
-            ? snapshot.lines[cell.row + 1]
-            : nil
-        guard previousRow != nil || nextRow != nil else {
-            return abort("noAdjacentRow directions=\(seed.directions)")
-        }
-
-        // bug B diagnostics v2 — one evaluation covers both the real
-        // decision and (on the abort path below) the DEBUG diagnostic;
-        // `resolveWrappedCandidate`/`diagnoseWrappedCandidate` calls
-        // would otherwise each re-run the same per-direction filesystem
-        // probes independently.
-        let evaluation = resolver.evaluateWrappedCandidate(
-            seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd
-        )
-        guard let candidate = evaluation.candidate else {
+        // cmux-shared-behavior policy — the SAME entry point the hover
+        // path calls (`ExternalHoverWorkService.resolveFully`): the
+        // geometry-aware, multi-row evaluator first, the legacy 2-row
+        // overload only if that finds nothing. `snapshot.lines` is the
+        // whole viewport capture; the shared entry point slices it down
+        // to the clicked±3 window it and hover both use.
+        guard let candidate = resolver.resolveWrappedCandidate(
+            seed: seed, rows: snapshot.lines, clickedIndex: cell.row, columns: Int(metrics.columns), cwd: cwd
+        ) else {
             // Shape-only diagnostic (never raw row/token/fragment text) —
             // structured fields first, `cwd` last, same redaction reason
-            // as the `noSeed` case above. `outcomes` (already computed by
-            // `evaluation` above) and `diagnoseCandidateShape` are logged
-            // together; the latter is its own bounded pass (see its doc)
-            // since it continues past guards `evaluation` itself stopped
-            // at, which is a different computation, not a duplicate of it.
+            // as the `noSeed` case above. Re-derives `previousRow`/
+            // `nextRow` for the legacy-shaped diagnostic calls below
+            // (bug B diagnostics v2 predates the shared, window-based
+            // entry point and only ever reasoned about the adjacent-row
+            // pair) — DEBUG-only, so this costs nothing in a release
+            // build.
             #if DEBUG
+            let previousRow: String? = cell.row > 0 ? snapshot.lines[cell.row - 1] : nil
+            let nextRow: String? = cell.row + 1 < snapshot.lines.count ? snapshot.lines[cell.row + 1] : nil
+            let evaluation = resolver.evaluateWrappedCandidate(
+                seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd
+            )
             let shape = resolver.diagnoseCandidateShape(
                 seed: seed, previousRow: previousRow, nextRow: nextRow, cwd: cwd,
                 cellRow: cell.row, cellColumn: cell.column, gridColumns: Int(metrics.columns)
