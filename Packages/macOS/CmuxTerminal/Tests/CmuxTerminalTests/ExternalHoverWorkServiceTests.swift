@@ -15,7 +15,23 @@ import CmuxTerminalCore
     private static let existingPath = "/Users/dev/project/very-long-directory-name/file.txt"
     private static let previousRowText = "/Users/dev/project/very-long-directory-name/"
     private static let clickedRowText = "file.txt"
-    private static let physicalRowsText = previousRowText + "\n" + clickedRowText + "\n"
+
+    // #8810 widened the read window from clicked±1 (3 rows) to clicked±3
+    // (7 rows) — `previousRowText`/`clickedRowText` always sit at
+    // ABSOLUTE rows 4/5 regardless of how wide a window the caller
+    // requests, so every fixture below builds its text from whatever
+    // `topRow`/`rowCount` the service actually asks for instead of
+    // returning one fixed string that only happened to line up with the
+    // OLD, narrower window.
+    private static func physicalRowsText(topRow: UInt32, rowCount: UInt32) -> String {
+        (0..<Int(rowCount)).map { offset -> String in
+            switch Int(topRow) + offset {
+            case 4: return previousRowText
+            case 5: return clickedRowText
+            default: return ""
+            }
+        }.joined(separator: "\n") + "\n"
+    }
 
     private static func makeLifetime(_ generation: UInt64 = 1) -> RuntimeSurfaceLifetimeID {
         .init(surfaceID: UUID(), runtimeSurfaceGeneration: generation)
@@ -62,6 +78,12 @@ import CmuxTerminalCore
         surface: ghostty_surface_t,
         cell: ExternalHoverGridCell,
         requestGeneration: UInt64,
+        // 80 — far wider than any fixture row in this file, so the
+        // geometry-aware evaluator's fullness guard fails closed on
+        // every boundary and every existing test keeps exercising the
+        // legacy 2-row fallback exactly as it did before #8810's shared
+        // entry point existed.
+        gridColumns: Int = 80,
         surfaceSerial: UInt64 = 0
     ) -> ExternalHoverWorkRequest {
         .init(
@@ -70,6 +92,7 @@ import CmuxTerminalCore
             requestGeneration: requestGeneration,
             cell: cell,
             viewportRowCount: 10,
+            gridColumns: gridColumns,
             cwd: "/tmp",
             mirror: mirror,
             coordinator: coordinator,
@@ -109,10 +132,10 @@ import CmuxTerminalCore
         ExternalHoverWorkService(
             teardownCoordinator: teardownCoordinator,
             resolver: TerminalPathResolver(fileExists: { $0 == Self.existingPath }),
-            readPhysicalRows: { _, _, _ in
+            readPhysicalRows: { _, topRow, rowCount in
                 counts.reads += 1
                 onRead?()
-                return Self.physicalRowsText
+                return Self.physicalRowsText(topRow: topRow, rowCount: rowCount)
             },
             callSetter: { _, _, _, _, _, hostEventID in
                 counts.setterCalls += 1
@@ -174,10 +197,12 @@ import CmuxTerminalCore
         mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 1, eligible: true, visible: true))
         let mailboxCoordinator = Self.makeCoordinator()
 
-        // Clicked row is 5 (nonzero, and the read window's topRow=4 !=
+        // Clicked row is 5 (nonzero, and the read window's topRow=2 !=
         // clickedRow — the exact shape review Blocking 6 flagged as at
         // risk of a 1-row conflation for the `.previous` direction, whose
-        // fragment lives on the row ABOVE the clicked one).
+        // fragment lives on the row ABOVE the clicked one). #8810 widened
+        // the read window to clicked±3, so topRow is now 2 (not the old
+        // clicked±1 window's 4) and rowCount is 7 (not 3).
         let request = makeRequest(
             lifetimeID: lifetimeID, mirror: mirror, coordinator: mailboxCoordinator,
             surface: surface, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 1
@@ -186,8 +211,8 @@ import CmuxTerminalCore
 
         #expect(mailboxCoordinator.currentMailbox.pending?.path == Self.existingPath)
         let cache = await service.debugCache(for: lifetimeID)
-        #expect(cache?.topRow == 4)
-        #expect(cache?.rowCount == 3)
+        #expect(cache?.topRow == 2)
+        #expect(cache?.rowCount == 7)
         // Absolute viewport ranges: the clicked token ("file.txt") at row 5
         // (the clicked row itself, offset 0), and the winning `.previous`
         // fragment at row 4 — ONE ROW ABOVE, never row 5 or row 6, which is
@@ -219,7 +244,11 @@ import CmuxTerminalCore
         let row32 = "  research/docs/notes/2026-07-31_scaffold_kl_foundations_and_meas"
         let mdFile = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
         let htmlFile = cwd + "/research/docs/notes/2026-07-31_scaffold_kl_foundations_and_measurement_limits.html"
-        let physicalRowsText = row30 + "\n" + row31 + "\n" + row32 + "\n"
+        // #8810 widened the read window to clicked±3 (7 rows) — clicked
+        // row 5, topRow 2, so this fixture's 3 real rows sit at absolute
+        // 4/5/6 (local 2/3/4), padded with empty rows on both sides to
+        // fill the full 7-row read the service now always requests.
+        let physicalRowsText = ["", "", row30, row31, row32, "", ""].joined(separator: "\n") + "\n"
 
         let lifetimeID = Self.makeLifetime()
         let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
@@ -252,10 +281,12 @@ import CmuxTerminalCore
         )
 
         // row31 (clicked) at absolute row 5, matching this file's own
-        // "nonzero viewport offset" convention (topRow=4 != clickedRow).
+        // "nonzero viewport offset" convention (topRow != clickedRow).
+        // gridColumns: 65 — matches design-gate-release-bugB.md §4.1's
+        // real observed shape (row30/row32 both reach column 65).
         let request = ExternalHoverWorkRequest(
             lifetimeID: lifetimeID, surface: surface, requestGeneration: 1,
-            cell: ExternalHoverGridCell(row: 5, column: 12), viewportRowCount: 10, cwd: cwd,
+            cell: ExternalHoverGridCell(row: 5, column: 12), viewportRowCount: 10, gridColumns: 65, cwd: cwd,
             mirror: mirror, coordinator: mailboxCoordinator, surfaceSerial: 0
         )
         await service.submit(request).value
@@ -363,9 +394,11 @@ import CmuxTerminalCore
         let service = ExternalHoverWorkService(
             teardownCoordinator: coordinator,
             resolver: TerminalPathResolver(fileExists: { $0 == Self.existingPath }),
-            readPhysicalRows: { _, _, _ in
+            readPhysicalRows: { _, topRow, rowCount in
                 counts.reads += 1
-                return returnResolvable.withLock { $0 } ? Self.physicalRowsText : "\n\n\n"
+                return returnResolvable.withLock { $0 }
+                    ? Self.physicalRowsText(topRow: topRow, rowCount: rowCount)
+                    : Array(repeating: "", count: Int(rowCount)).joined(separator: "\n") + "\n"
             },
             callSetter: { _, _, _, _, _, hostEventID in
                 counts.setterCalls += 1
@@ -876,9 +909,9 @@ import CmuxTerminalCore
         let service = ExternalHoverWorkService(
             teardownCoordinator: teardownCoordinator,
             resolver: TerminalPathResolver(fileExists: { $0 == Self.existingPath }),
-            readPhysicalRows: { _, _, _ in
+            readPhysicalRows: { _, topRow, rowCount in
                 counts.reads += 1
-                return Self.physicalRowsText
+                return Self.physicalRowsText(topRow: topRow, rowCount: rowCount)
             },
             callSetter: { _, _, _, _, _, hostEventID in
                 counts.setterCalls += 1
@@ -936,11 +969,16 @@ import CmuxTerminalCore
         let mirror = HoverCallbackMirror()
         let mailboxCoordinator = Self.makeCoordinator()
 
-        // `Self.physicalRowsText` is `previousRowText + "\n" + clickedRowText
-        // + "\n"` — exactly 2 newlines, so a bare `omittingEmptySubsequences:
-        // false` split would yield 3 raw entries.
-        let expectedNewlineCount = 2
-        let expectedRawEntryCount = 3
+        // Clicked row 5 with the default `viewportRowCount: 10` reads
+        // `topRow: 2, rowCount: 7` (clicked±3) — `Self.physicalRowsText`
+        // built for that window is 7 lines joined by `\n` (6 separators)
+        // plus a trailing sentinel newline: 7 newlines, so a bare
+        // `omittingEmptySubsequences: false` split would yield 8 raw
+        // entries.
+        let readTopRow: UInt32 = 2
+        let readRowCount: UInt32 = 7
+        let expectedNewlineCount = 7
+        let expectedRawEntryCount = 8
 
         func run(diagnosticsOn: Bool, surfaceSerial: UInt64, requestGeneration: UInt64) async {
             let lifetimeID = Self.makeLifetime()
@@ -998,7 +1036,7 @@ import CmuxTerminalCore
             "rawEntryCount must be newlineCount + 1, derived without allocating an array"
         )
         #expect(
-            onLine.contains("textBytes=\(Self.physicalRowsText.utf8.count)"),
+            onLine.contains("textBytes=\(Self.physicalRowsText(topRow: readTopRow, rowCount: readRowCount).utf8.count)"),
             "textBytes must be the real read text's byte count"
         )
         #expect(
@@ -1117,7 +1155,9 @@ import CmuxTerminalCore
         )).value
         #expect(counts.metricsCalls == 1, "gate ON must compute read metrics exactly once for one request")
         #expect(
-            counts.lastMetrics == ExternalHoverWorkService.defaultReadMetrics(Self.physicalRowsText),
+            counts.lastMetrics == ExternalHoverWorkService.defaultReadMetrics(
+                Self.physicalRowsText(topRow: 2, rowCount: 7)
+            ),
             "the computed metrics must be the REAL values for this fixture's text, not a stand-in"
         )
         #expect(teardownCoordinator.surfaceSerialRegistry.serial(for: onLifetime) == 222)

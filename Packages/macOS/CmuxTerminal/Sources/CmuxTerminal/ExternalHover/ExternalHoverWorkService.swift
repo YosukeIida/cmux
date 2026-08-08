@@ -430,8 +430,17 @@ public actor ExternalHoverWorkService {
         }
 #endif
         let clickedRow = request.cell.row
-        let topRow = clickedRow > 0 ? clickedRow - 1 : clickedRow
-        let rowCount = min(3, request.viewportRowCount - topRow)
+        // #8810 — widened from clicked±1 (3 rows) to clicked±3 (7 rows,
+        // matching `TerminalPhysicalRowWindow.maxSnapshotRows`): the
+        // shared geometry-aware evaluator can span up to 4 rows on
+        // either side of the clicked one, and the read window is the
+        // one thing click (which reads its whole viewport) and hover
+        // must deliberately keep IDENTICAL for final-spec §13's
+        // row0/row1/row2 parity to hold at the system level, not just
+        // inside the resolver's own tests.
+        let maxSpan = UInt32(TerminalPhysicalRowWindow.maxSnapshotRows - 1) / 2
+        let topRow = clickedRow > maxSpan ? clickedRow - maxSpan : 0
+        let rowCount = min(UInt32(TerminalPhysicalRowWindow.maxSnapshotRows), request.viewportRowCount - topRow)
         guard rowCount > 0 else {
 #if DEBUG
             if diagnosticsOn {
@@ -518,7 +527,9 @@ public actor ExternalHoverWorkService {
         }
 #endif
 
-        guard let seed = resolver.wrappedPathSeed(in: clickedLine, column: request.cell.column, cwd: request.cwd) else {
+        guard let seed = resolver.wrappedPathSeed(
+            in: clickedLine, column: request.cell.column, cwd: request.cwd, columns: request.gridColumns
+        ) else {
 #if DEBUG
             if diagnosticsOn {
                 logResolve(outcome: "rejected", reason: "noSeed")
@@ -526,10 +537,12 @@ public actor ExternalHoverWorkService {
 #endif
             return nil
         }
-        let previousLine = clickedIndex > 0 ? lines[clickedIndex - 1] : nil
-        let nextLine = clickedIndex + 1 < lines.count ? lines[clickedIndex + 1] : nil
+        // cmux-shared-behavior policy — the SAME entry point the click
+        // path calls (`GhosttyTerminalView.prepareCommandClickContext`):
+        // geometry-aware evaluator first, legacy 2-row fallback only if
+        // that finds nothing.
         guard let resolved = resolver.resolveWrappedCandidate(
-            seed: seed, previousRow: previousLine, nextRow: nextLine, cwd: request.cwd
+            seed: seed, rows: lines, clickedIndex: clickedIndex, columns: request.gridColumns, cwd: request.cwd
         ) else {
 #if DEBUG
             if diagnosticsOn {
