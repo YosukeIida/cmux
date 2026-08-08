@@ -267,16 +267,16 @@ struct TerminalCommandClickArbitratorTests {
 
     @Test("The shared click composition resolves a bullet-prefixed leading row")
     func sharedClickCompositionResolvesBulletPrefixedLeadingRow() throws {
-        let cwd = "/tmp/leading-row"
+        let cwd = "/Users/yosuke/workspace/github.com/TMLlaboratory/s-code"
         let clickedRow = "● research/docs/notes/2026-07-31_key_cost_volume_price"
-        let nextRow = "  _and_probability_floor.md"
+        let nextRow = "_and_probability_floor.md"
         let expectedPath = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
         let resolver = TerminalPathResolver(fileExists: { path in path == expectedPath })
         let snapshot = GhosttyNSView.TerminalPhysicalViewportSnapshot(
             lines: [clickedRow, nextRow],
-            columns: 80
+            columns: 56
         )
-        let cell = GhosttyNSView.TerminalGridCell(row: 0, column: 12)
+        let cell = GhosttyNSView.TerminalGridCell(row: 0, column: 19)
 
         let candidate = try #require(
             GhosttyNSView.resolveCommandClickWrappedCandidate(

@@ -1749,16 +1749,16 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
 // its own overload independently.
 @Suite struct TerminalSharedResolutionEntryPointTests {
     @Test func clickResolvesBulletPrefixedLeadingRowThroughTextOnlyFallback() throws {
-        let cwd = "/tmp/leading-row"
+        let cwd = "/Users/yosuke/workspace/github.com/TMLlaboratory/s-code"
         let clickedRow = "● research/docs/notes/2026-07-31_key_cost_volume_price"
-        let nextRow = "  _and_probability_floor.md"
+        let nextRow = "_and_probability_floor.md"
         let expectedPath = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
         let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
 
         let resolution = try #require(
             resolver.resolveTextOnlyLeadingRowFallback(
                 clickedRow: clickedRow,
-                column: 12,
+                column: 19,
                 nextRow: nextRow,
                 cwd: cwd,
                 purpose: .click
@@ -1771,7 +1771,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
     @Test func hoverNeverUsesTheLeadingRowTextOnlyFallback() {
         let cwd = "/tmp/leading-row"
         let clickedRow = "● research/docs/notes/2026-07-31_key_cost_volume_price"
-        let nextRow = "  _and_probability_floor.md"
+        let nextRow = "_and_probability_floor.md"
         let expectedPath = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
         let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
 
@@ -1807,7 +1807,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
     @Test func leadingRowFallbackRejectsClickInNonASCIIOrPrefixRegion() {
         let cwd = "/tmp/leading-row"
         let clickedRow = "● research/docs/notes/2026-07-31_key_cost_volume_price"
-        let nextRow = "  _and_probability_floor.md"
+        let nextRow = "_and_probability_floor.md"
         let expectedPath = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
         let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
 
@@ -1815,6 +1815,43 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
             resolver.resolveTextOnlyLeadingRowFallback(
                 clickedRow: clickedRow,
                 column: 0,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .click
+            ) == nil
+        )
+    }
+
+    @Test func leadingRowFallbackRejectsExistingRowLocalTokenBeforeJoining() {
+        let cwd = "/tmp"
+        let clickedRow = "● /tmp/dir suffix"
+        let nextRow = "file.md"
+        let rowLocalPath = "/tmp/dir"
+        let joinedPath = "/tmp/dirfile.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([rowLocalPath, joinedPath]))
+
+        #expect(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 10,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .click
+            ) == nil
+        )
+    }
+
+    @Test func leadingRowFallbackRejectsAmbiguousBulletSecondCell() {
+        let cwd = "/tmp"
+        let clickedRow = "● research/docs/price"
+        let nextRow = ".md"
+        let expectedPath = cwd + "/research/docs/price.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
+
+        #expect(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 1,
                 nextRow: nextRow,
                 cwd: cwd,
                 purpose: .click
