@@ -999,20 +999,24 @@ public struct TerminalPathResolver: Sendable {
     ) -> TerminalWrappedPathResolution? {
         guard purpose == .click else { return nil }
         guard !clickedRow.unicodeScalars.allSatisfy(\.isASCII) else { return nil }
-        guard clickedRow.wrapContinuationToken(
-            atColumn: column,
-            maxIndentation: Self.maxContinuationIndentation
-        ) == nil else { return nil }
-        guard resolveVisibleLinePath(clickedRow, column: column, cwd: cwd) == nil else { return nil }
         guard let nextRow else { return nil }
 
         let characters = Array(clickedRow)
         guard let bodyStart = characters.firstIndex(where: { $0.unicodeScalars.allSatisfy(\.isASCII) }) else {
             return nil
         }
+        let prefix = characters[..<bodyStart]
+        // `column` is a terminal-cell coordinate while `characters` is a
+        // Swift Character array. There is no authoritative Ghostty width in
+        // this text-only API, so use a conservative upper bound: two cells
+        // per prefix scalar. A false negative is preferable to treating an
+        // ambiguous-width prefix cell as an ASCII body click.
+        let prefixCellUpperBound = prefix.reduce(into: 0) { width, character in
+            width += max(1, character.unicodeScalars.count * 2)
+        }
         let body = characters[bodyStart...]
         guard body.allSatisfy({ $0.unicodeScalars.allSatisfy(\.isASCII) }),
-              column >= bodyStart else {
+              column >= prefixCellUpperBound else {
             return nil
         }
 
@@ -1021,6 +1025,10 @@ public struct TerminalPathResolver: Sendable {
             .map { String($0) }
             .filter { $0.isWrappedPathPrefixShaped }
         guard pathTokens.count == 1, let token = pathTokens.first else { return nil }
+        // Row-local priority must not reinterpret a terminal-cell column as a
+        // Swift String index. Resolve the unique body token itself instead;
+        // if it already exists, this is not a wrapped candidate.
+        guard resolveQuicklookPath(token, cwd: cwd) == nil else { return nil }
 
         // The leading row has no trustworthy cell range. The existing
         // evaluator only needs the token text for its `.next` guards; the
