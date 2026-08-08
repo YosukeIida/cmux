@@ -3384,6 +3384,27 @@ class GhosttyApp {
             // before `receiveTransition` (review Blocking 1/5) — its
             // return value is the ack reducer's `performAction` verbatim.
             let hoverAction = action.action.external_link_hover
+            // (C) diagnostics — #8810 426ms-delay investigation
+            // (diagnostics-only, no behavior change): the exact moment
+            // Ghostty's renderer thread reached Swift via `performAction`
+            // — logged BEFORE any of this case's own mailbox/coordinator
+            // work, so it's callback-ENTRY time, not post-processing
+            // time. Pairs with the Zig-side `stage=ghosttyValidation
+            // ... transitionSnapshot=true` ring entry `generic.zig`'s
+            // render loop pushes at transition-value-snapshot time, to
+            // localize where the delay actually is: in Ghostty's own
+            // render loop (if this line lands late relative to that one)
+            // or downstream in the renderer thread's wakeup/delivery to
+            // the apprt (if that one lands promptly but this one is
+            // late). Same gate as every other (C) diagnostics line.
+            #if DEBUG
+            if ExternalHoverDiagnosticsGate.isEnabled {
+                cmuxDebugLog(
+                    "link.externalHover stage=callbackEntry surfaceSerial=\(surfaceView.externalHoverSurfaceSerial) " +
+                    "active=\(hoverAction.active) tokenBits0=\(hoverAction.token_bits.0)"
+                )
+            }
+            #endif
             let token = HoverActivationTokenValue(
                 bits: (
                     hoverAction.token_bits.0,
@@ -4045,7 +4066,12 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     private let externalHoverRecomputeScheduler = MainActorDeferredActionScheduler()
     // (C) ExternalHover diagnostics — this surface's own serial. See
     // `Self.externalHoverSurfaceSerialCounter`'s doc.
-    private let externalHoverSurfaceSerial: UInt64 = GhosttyNSView.externalHoverSurfaceSerialCounter.wrappingIncrementRelaxed()
+    // `fileprivate`, not `private`: `GhosttyApp.handleAction`'s
+    // `GHOSTTY_ACTION_EXTERNAL_LINK_HOVER` case (a different type, same
+    // file) reads this synchronously from the renderer-callback path for
+    // its own `stage=callbackEntry` diagnostic line — same rationale as
+    // `hoverCallbackMirror`'s own `fileprivate` above.
+    fileprivate let externalHoverSurfaceSerial: UInt64 = GhosttyNSView.externalHoverSurfaceSerialCounter.wrappingIncrementRelaxed()
     // Pure reducer (see `TerminalHoverIndicatorState`'s own doc) — the
     // sole owner of "which mechanism is currently displayed" and "what
     // native result is being held back while external is active". This

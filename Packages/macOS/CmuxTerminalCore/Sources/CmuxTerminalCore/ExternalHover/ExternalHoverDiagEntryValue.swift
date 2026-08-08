@@ -27,6 +27,17 @@ public struct ExternalHoverDiagEntryValue: Sendable, Equatable {
     public var firstForActivation: Bool {
         flags & 0x1 != 0
     }
+
+    /// `flags` bit 1 — diagnostics-only, added for the #8810 investigation
+    /// into the ~426ms setter-to-transition delivery delay. Set only on
+    /// the `source=render` entry `generic.zig`'s render loop pushes at
+    /// the exact point it creates a transition value snapshot (never on
+    /// the ordinary per-frame validation entry `recordRenderVerdict`
+    /// pushes) — see `link.zig`'s `external_hover_diag_flag_transition_snapshot`
+    /// doc.
+    public var isTransitionSnapshot: Bool {
+        flags & 0x2 != 0
+    }
 }
 
 /// `source` field decode. Every entry has exactly one source — there is no
@@ -146,6 +157,6 @@ extension ExternalHoverDiagEntryValue {
         let verdictText = ExternalHoverDiagVerdictValue.describe(verdict)
         return "stage=ghosttyValidation surfaceSerial=\(surfaceSerial) event=\(event) " +
             "source=\(sourceText) reason=\(reasonText) verdict=\(verdictText) " +
-            "firstForActivation=\(firstForActivation) seq=\(seq)"
+            "firstForActivation=\(firstForActivation) transitionSnapshot=\(isTransitionSnapshot) seq=\(seq)"
     }
 }
