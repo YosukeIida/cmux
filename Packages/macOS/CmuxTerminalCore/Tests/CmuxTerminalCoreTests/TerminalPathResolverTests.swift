@@ -1748,6 +1748,166 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
 // hover production call sites now go through, instead of each choosing
 // its own overload independently.
 @Suite struct TerminalSharedResolutionEntryPointTests {
+    @Test func clickResolvesBulletPrefixedLeadingRowThroughTextOnlyFallback() throws {
+        let cwd = "/tmp/leading-row"
+        let clickedRow = "● research/docs/notes/2026-07-31_key_cost_volume_price"
+        let nextRow = "  _and_probability_floor.md"
+        let expectedPath = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
+
+        let resolution = try #require(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 12,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .click
+            )
+        )
+        #expect(resolution.path == expectedPath)
+        #expect(resolution.cellSpans == .unavailableNonASCIIRow)
+    }
+
+    @Test func hoverNeverUsesTheLeadingRowTextOnlyFallback() {
+        let cwd = "/tmp/leading-row"
+        let clickedRow = "● research/docs/notes/2026-07-31_key_cost_volume_price"
+        let nextRow = "  _and_probability_floor.md"
+        let expectedPath = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
+
+        #expect(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 12,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .hover
+            ) == nil
+        )
+    }
+
+    @Test func leadingRowFallbackRejectsMultiplePathShapedBodyTokens() {
+        let cwd = "/tmp/leading-row"
+        let clickedRow = "● research/docs/notes/price /tmp/other"
+        let nextRow = "  .md"
+        let firstCandidate = cwd + "/research/docs/notes/price.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([firstCandidate]))
+
+        #expect(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 12,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .click
+            ) == nil
+        )
+    }
+
+    @Test func leadingRowFallbackRejectsClickInNonASCIIOrPrefixRegion() {
+        let cwd = "/tmp/leading-row"
+        let clickedRow = "● research/docs/notes/2026-07-31_key_cost_volume_price"
+        let nextRow = "  _and_probability_floor.md"
+        let expectedPath = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
+
+        #expect(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 0,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .click
+            ) == nil
+        )
+    }
+
+    @Test func leadingRowFallbackRejectsNonASCIIInsideTheBody() {
+        let cwd = "/tmp/leading-row"
+        let clickedRow = "● research/docs/notes/price_日本"
+        let nextRow = "  .md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([cwd + "/research/docs/notes/price_日本.md"]))
+
+        #expect(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 12,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .click
+            ) == nil
+        )
+    }
+
+    @Test func leadingRowFallbackNeverExtendsPastItsTwoRowSpan() {
+        let cwd = "/tmp/leading-row"
+        let clickedRow = "● research/docs/notes/price"
+        let nextRow = "  _and_probability_floor"
+        let threeRowPath = cwd + "/research/docs/notes/price_and_probability_floor.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([threeRowPath]))
+
+        #expect(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 12,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .click
+            ) == nil
+        )
+    }
+
+    @Test func leadingRowFallbackLeavesPreviousRowFallbackUnchanged() throws {
+        let cwd = "/tmp/leading-row"
+        let previousRow = "● research/docs/notes/2026-07-31_key_cost_volume_price_and_probab"
+        let clickedRow = "  ility_floor.md"
+        let nextRow = "  unrelated status"
+        let expectedPath = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 4, cwd: cwd, columns: 65))
+
+        let resolution = try #require(
+            resolver.resolveWrappedCandidate(
+                seed: seed,
+                rows: [previousRow, clickedRow, nextRow],
+                clickedIndex: 1,
+                columns: 65,
+                cwd: cwd,
+                purpose: .click
+            )
+        )
+        #expect(resolution.path == expectedPath)
+        #expect(resolution.cellSpans == .unavailableNonASCIIRow)
+    }
+
+    @Test func allASCIILeadingRowStillUsesTheExistingSeedPath() throws {
+        let cwd = "/tmp/leading-row"
+        let clickedRow = "research/docs/notes/price"
+        let nextRow = "  _and_probability_floor.md"
+        let expectedPath = cwd + "/research/docs/notes/price_and_probability_floor.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
+        let seed = try #require(resolver.wrappedPathSeed(in: clickedRow, column: 12, cwd: cwd))
+
+        let regularResolution = try #require(
+            resolver.resolveWrappedCandidate(
+                seed: seed,
+                previousRow: nil,
+                nextRow: nextRow,
+                cwd: cwd
+            )
+        )
+        #expect(regularResolution.path == expectedPath)
+        #expect(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 12,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .click
+            ) == nil
+        )
+    }
+
     // design-decision-b1-fallback-policy.md rule 2 — bug B's non-ASCII
     // `.previous` row IS the narrow, click-only fallback exception: the
     // geometry-aware evaluator can't judge it at all (row30 is
