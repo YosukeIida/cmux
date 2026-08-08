@@ -150,6 +150,16 @@ public struct TerminalWrappedPathSeed: Sendable {
     /// caller never needs to re-tokenize to find where to underline it.
     let tokenStartColumn: Int
     let tokenEndColumn: Int
+    /// final-spec-scope-expansion-8810.md §3 — which row-local-hit state
+    /// `wrappedPathSeed(in:column:cwd:columns:)` left this seed in, for
+    /// the contiguous-span evaluator to route on. Internal (never
+    /// exposed): only ``TerminalPathResolver`` itself constructs a seed,
+    /// and only it needs to branch on this — see
+    /// ``TerminalRowLocalDisposition``'s own doc for what each case
+    /// means and why `evaluateContiguousSpans` must NEVER re-derive this
+    /// by calling ``resolveVisibleLinePath(_:column:cwd:)`` again itself
+    /// (final-spec §8 rule 1: never re-probe the clicked token).
+    let disposition: TerminalRowLocalDisposition
 }
 
 /// (B) ExternalHover — one cell span to underline, relative to the clicked
@@ -411,35 +421,59 @@ public struct TerminalPathResolver: Sendable {
     ///   - clickedRow: The full text of the row under the cursor.
     ///   - column: The zero-based column under the cursor.
     ///   - cwd: The surface's working directory.
+    ///   - columns: The physical grid's column count, when known —
+    ///     final-spec-scope-expansion-8810.md §3.2's third row-local
+    ///     disposition (``TerminalRowLocalDisposition/rowLocalHitAwaitingMirrorSlashSeam``)
+    ///     needs this to detect whether the clicked token reaches the
+    ///     row's strict physical right edge, which a caller with no
+    ///     window/geometry at hand (the legacy 2-row callers) simply
+    ///     can't supply — `nil` here can NEVER reach that disposition,
+    ///     only ``TerminalRowLocalDisposition/noRowLocalHit`` or
+    ///     ``TerminalRowLocalDisposition/explicitTrailingSlashSeamBypass``,
+    ///     exactly matching this method's pre-§3.2 behavior byte-for-byte.
     /// - Returns: A seed naming which adjacent row would complete the
     ///   token, or `nil` when no wrapped-path candidate touches `column`.
     /// review-slash-boundary-and-codex-comparison.md §2's row1/leading-side
     /// fix (issue #8810 bug A): a row-local hit no longer unconditionally
     /// wins. Token/range extraction now runs BEFORE the row-local check, and
-    /// row-local resolving still returns `nil` here in every case EXCEPT one
-    /// narrow exception — an explicit `/` continuation seam — mirroring
-    /// Ghostty's own `link_wrap.zig` treating a trailing `/` as stronger
-    /// continuation evidence than ordinary mid-word adjacency.
+    /// row-local resolving still returns `nil` here in every case EXCEPT two
+    /// narrow exceptions — see ``TerminalRowLocalDisposition``'s own doc for
+    /// each case, and final-spec §3 generally.
     ///
-    /// The exception requires: the match has a `.next` direction (which,
-    /// by ``String/wrapContinuationToken(atColumn:maxIndentation:)``'s own
+    /// The FIRST exception (bug A, ``TerminalRowLocalDisposition/explicitTrailingSlashSeamBypass``)
+    /// requires: the match has a `.next` direction (which, by
+    /// ``String/wrapContinuationToken(atColumn:maxIndentation:)``'s own
     /// construction, already implies the token touches the row's trailing
     /// boundary — condition 3 in the design doc is structurally guaranteed
     /// by condition 1, not checked separately), and the clicked token
-    /// itself ends with `/`. Meeting this only produces a PROVISIONAL
-    /// seed: the actual decision still requires the adjacent row's
-    /// fragment to be unindented and the exact joined candidate to exist
-    /// (``resolveSingleDirection(_:seed:adjacentRow:cwd:)``'s matching
-    /// `explicitSlashSeam` bypass of the `fragmentAloneExists` guard). If
-    /// that later join fails, ``resolveWrappedCandidate(seed:previousRow:nextRow:cwd:)``
-    /// returns `nil` exactly as if this method had returned `nil` directly,
-    /// so a caller's existing row-local fallback (triggered by a `nil`
-    /// candidate, not by a `nil` seed specifically) still applies
-    /// identically either way.
+    /// itself ends with `/`.
+    ///
+    /// The SECOND exception (final-spec §3.2,
+    /// ``TerminalRowLocalDisposition/rowLocalHitAwaitingMirrorSlashSeam``)
+    /// requires `columns` to be supplied AND the clicked token to reach
+    /// the row's strict physical right edge — final-spec §1's adopted
+    /// `fullnessTolerance = 0` policy, matching
+    /// ``TerminalWrapGeometry``'s own default; there is no lower row
+    /// available at seed-construction time to route this through
+    /// ``WrapBoundaryOracle`` the way the evaluator's OWN boundary checks
+    /// do, so this uses ``String/lastNonWhitespaceColumn`` directly with
+    /// that same tolerance-0 semantics spelled out inline instead.
+    ///
+    /// EITHER exception only produces a PROVISIONAL seed: the actual
+    /// decision still requires further confirmation downstream (bug A:
+    /// ``resolveSingleDirection(_:seed:adjacentRow:cwd:)``'s matching
+    /// `explicitSlashSeam` bypass; §3.2: `evaluateContiguousSpans`'s own
+    /// mirror-seam-only gating on this disposition). If that later
+    /// confirmation fails, `resolveWrappedCandidate` returns `nil` exactly
+    /// as if this method had returned `nil` directly, so a caller's
+    /// existing row-local fallback (triggered by a `nil` candidate, not
+    /// by a `nil` seed specifically) still applies identically either
+    /// way — final-spec §3.2 rule 4.
     public func wrappedPathSeed(
         in clickedRow: String,
         column: Int,
-        cwd: String
+        cwd: String,
+        columns: Int? = nil
     ) -> TerminalWrappedPathSeed? {
         guard let match = clickedRow.wrapContinuationToken(
             atColumn: column,
@@ -448,17 +482,27 @@ public struct TerminalPathResolver: Sendable {
             return nil
         }
 
+        let disposition: TerminalRowLocalDisposition
         if resolveVisibleLinePath(clickedRow, column: column, cwd: cwd) != nil {
-            guard match.directions.contains(.next), match.token.hasSuffix("/") else {
+            if match.directions.contains(.next), match.token.hasSuffix("/") {
+                disposition = .explicitTrailingSlashSeamBypass
+            } else if let columns,
+                      let lastColumn = clickedRow.lastNonWhitespaceColumn,
+                      lastColumn >= columns - 1 {
+                disposition = .rowLocalHitAwaitingMirrorSlashSeam
+            } else {
                 return nil
             }
+        } else {
+            disposition = .noRowLocalHit
         }
 
         return TerminalWrappedPathSeed(
             directions: match.directions,
             token: match.token,
             tokenStartColumn: match.startColumn,
-            tokenEndColumn: match.endColumn
+            tokenEndColumn: match.endColumn,
+            disposition: disposition
         )
     }
 
@@ -648,6 +692,20 @@ public struct TerminalPathResolver: Sendable {
         nextRow: String?,
         cwd: String
     ) -> (candidate: TerminalWrappedPathResolution?, outcomes: [TerminalWrapDirection: TerminalWrappedCandidateDirectionOutcome]) {
+        // final-spec §3.2 rule 2 — a seed in this disposition may ONLY
+        // produce a candidate through a boundary that satisfies
+        // `mirrorSlashSeam`, which needs `columns` (a window's, never
+        // just two bare row strings) to evaluate at all. This 2-row
+        // legacy path structurally has no `columns`, so it can never
+        // satisfy rule 2 — it must always defer to the existing
+        // row-local path (rule 4), never attempt the ordinary
+        // per-direction join `resolveSingleDirection` would otherwise
+        // run. Only the geometry-aware `resolveWrappedCandidate(seed:window:cwd:geometry:)`
+        // overload can actually resolve this disposition.
+        guard seed.disposition != .rowLocalHitAwaitingMirrorSlashSeam else {
+            return (nil, [:])
+        }
+
         var outcomes: [TerminalWrapDirection: TerminalWrappedCandidateDirectionOutcome] = [:]
 
         if seed.directions.contains(.previous), let previousRow {
@@ -1073,12 +1131,53 @@ public struct TerminalPathResolver: Sendable {
             return SpanPiece(text: match.fragment, startColumn: match.startColumn, endColumn: match.endColumn)
         }
 
-        let minStart = max(0, clickedIndex - (Self.maxWrappedRows - 1))
+        // final-spec §3.2 rules 1-4 — a seed in this disposition may
+        // NEVER extend upward (rule 3: only "下流行" — downstream rows —
+        // may be added once the mirror boundary holds) and may ONLY
+        // produce a candidate at all when the boundary immediately after
+        // the clicked row satisfies `mirrorSlashSeam` (rule 2). Checked
+        // ONCE here, not per-span inside the loop below, since it's a
+        // fixed fact about this boundary, independent of `spanEnd`; if
+        // it doesn't hold, rule 4 applies — no wrapped candidate, the
+        // caller's existing row-local path is unaffected.
+        if seed.disposition == .rowLocalHitAwaitingMirrorSlashSeam {
+            guard clickedIndex + 1 < window.rows.count,
+                  mirrorSlashSeam(upperRow: window.rows[clickedIndex], lowerRow: window.rows[clickedIndex + 1]) else {
+                return (nil, 0)
+            }
+        }
+
+        let minStart = seed.disposition == .rowLocalHitAwaitingMirrorSlashSeam
+            ? clickedIndex
+            : max(0, clickedIndex - (Self.maxWrappedRows - 1))
         let maxEnd = min(window.rows.count - 1, clickedIndex + (Self.maxWrappedRows - 1))
 
         var successes: [SpanSuccess] = []
         for spanStart in minStart...clickedIndex {
+            // final-spec §5.3 — extending a span upward when the
+            // tokenizer didn't license `.previous` for the clicked token
+            // (the literal-`/`-continuation case it deliberately keeps
+            // `.next`-only) is eligible ONLY through the mirror-seam
+            // exception at the SINGLE boundary immediately above the
+            // clicked row, and never propagates further: this is that
+            // row's own narrow exception (final-spec §3.3's row1-click
+            // scenario is its sole justification), not a general
+            // upward-search license the seed's own `directions` didn't
+            // grant. Without this, an absolute-prefixed token could
+            // spuriously reach two-or-more rows upward through nothing
+            // but incidental fullness on an intermediate boundary — the
+            // exact coincidental-override shape final-spec §4.4 warns is
+            // never fully excludable, so this narrows it as tightly as
+            // the one documented scenario requires.
+            if spanStart < clickedIndex, !seed.directions.contains(.previous) {
+                guard spanStart == clickedIndex - 1,
+                      mirrorSlashSeam(upperRow: window.rows[clickedIndex - 1], lowerRow: window.rows[clickedIndex])
+                else { continue }
+            }
             for spanEnd in clickedIndex...maxEnd {
+                if spanEnd > clickedIndex {
+                    guard seed.directions.contains(.next) else { continue }
+                }
                 let length = spanEnd - spanStart + 1
                 guard length >= 2, length <= Self.maxWrappedRows else { continue }
 
