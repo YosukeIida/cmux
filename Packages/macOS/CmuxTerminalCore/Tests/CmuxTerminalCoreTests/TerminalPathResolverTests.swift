@@ -1748,6 +1748,20 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
 // hover production call sites now go through, instead of each choosing
 // its own overload independently.
 @Suite struct TerminalSharedResolutionEntryPointTests {
+    @Test func verifiedNarrowScalarMembershipAndMeasurementMetadataStayPinned() {
+        let metadata = TerminalRowCellLayout.measuredNarrowScalarMetadata
+        #expect(metadata.map { $0.scalar.value } == [0x2022, 0x25CF, 0x25A0, 0x25CB, 0x2B24])
+        #expect(Set(metadata.map(\.ghosttyCommit)) == ["fc41fac364138c8b25fba1d32c179c76e785d7fe"])
+        #expect(Set(metadata.map(\.measuredOn)) == ["2026-08-08"])
+        #expect(Set(metadata.map(\.method)) == [
+            "ghostty/src/unicode/main.zig codepointWidth() via zig build test"
+        ])
+        #expect(TerminalRowCellLayout.verified(for: "•●■○⬤") != nil)
+        #expect(TerminalRowCellLayout.verified(for: "●︎") == nil)
+        #expect(TerminalRowCellLayout.verified(for: "●\tpath") == nil)
+        #expect(TerminalRowCellLayout.verified(for: "エラー: /tmp/path") == nil)
+    }
+
     @Test func clickResolvesBulletPrefixedLeadingRowThroughTextOnlyFallback() throws {
         let cwd = "/Users/yosuke/workspace/github.com/TMLlaboratory/s-code"
         let clickedRow = "● research/docs/notes/2026-07-31_key_cost_volume_price"
