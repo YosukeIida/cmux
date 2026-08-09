@@ -181,7 +181,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
     // with both internal boundaries full — the revised rule permits the
     // longer span when its leading boundary is the legacy slash seam.
     @Test("`.explicitTrailingSlashSeamBypass` adopts a dominating 3-row candidate when its leading slash seam is valid")
-    func explicitTrailingSlashSeamBypassRejectsADominatingThreeRowCandidate() throws {
+    func explicitTrailingSlashSeamBypassAdoptsADominatingThreeRowCandidate() throws {
         let cwd = "/tmp/b2"
         let rowDocs = "docs/"
         let rowReport = "report.part"

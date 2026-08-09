@@ -1751,7 +1751,7 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
     @Test func verifiedNarrowScalarMembershipAndMeasurementMetadataStayPinned() {
         let metadata = TerminalRowCellLayout.measuredNarrowScalarMetadata
         #expect(metadata.map { $0.scalar.value } == [0x2022, 0x25CF, 0x25A0, 0x25CB, 0x2B24])
-        #expect(Set(metadata.map(\.ghosttyCommit)) == ["fc41fac364138c8b25fba1d32c179c76e785d7fe"])
+        #expect(Set(metadata.map(\.ghosttyCommit)) == ["abcf5697d4fcd05e29a83ccfc090d6e234952849"])
         #expect(Set(metadata.map(\.measuredOn)) == ["2026-08-08"])
         #expect(Set(metadata.map(\.method)) == [
             "ghostty/src/unicode/main.zig codepointWidth() via zig build test"
