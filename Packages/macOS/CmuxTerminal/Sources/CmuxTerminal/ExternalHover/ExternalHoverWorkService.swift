@@ -471,12 +471,23 @@ public actor ExternalHoverWorkService {
         // gate internally.
         func logResolve(
             outcome: String, reason: String? = nil, spanCount: Int = 0,
-            candidateLength: Int = 0, directionsTried: Int = 0
+            candidateLength: Int = 0, directionsTried: Int = 0,
+            gridColumns: Int? = nil, clickedLastCol: Int? = nil,
+            prevLastCol: Int? = nil, nextLastCol: Int? = nil,
+            evaluatorReason: String? = nil
         ) {
+            let geometryFields: String
+            if let gridColumns, let clickedLastCol, let prevLastCol, let nextLastCol {
+                geometryFields = "gridColumns=\(gridColumns) clickedLastCol=\(clickedLastCol) " +
+                    "prevLastCol=\(prevLastCol) nextLastCol=\(nextLastCol) "
+            } else {
+                geometryFields = ""
+            }
             logDebugEvent(
                 "link.externalHover stage=resolve surfaceSerial=\(request.surfaceSerial) event=\(request.requestGeneration) " +
                 "spanCount=\(spanCount) candidateLength=\(candidateLength) directionsTried=\(directionsTried) " +
-                "outcome=\(outcome)" + (reason.map { " reason=\($0)" } ?? "")
+                geometryFields + "outcome=\(outcome)" + (reason.map { " reason=\($0)" } ?? "") +
+                (evaluatorReason.map { " evaluatorReason=\($0)" } ?? "")
             )
         }
 #endif
@@ -588,13 +599,27 @@ public actor ExternalHoverWorkService {
             // with `purpose: .hover` so it can never reach the conservative
             // click-only fallback.
             directionsTried = seed.directions.count
-            guard let candidate = resolver.resolveWrappedCandidate(
+            let resolution = resolver.resolveWrappedCandidateWithOutcome(
                 seed: seed, rows: lines, clickedIndex: clickedIndex, columns: snapshot.columns, cwd: request.cwd,
                 purpose: .hover
-            ) else {
+            )
+            guard let candidate = resolution.candidate else {
 #if DEBUG
                 if diagnosticsOn {
-                    logResolve(outcome: "rejected", reason: "noCandidate", directionsTried: directionsTried)
+                    let previousLastCol = clickedIndex > 0
+                        ? (lines[clickedIndex - 1].lastNonWhitespaceColumn ?? -1)
+                        : -1
+                    let nextLastCol = clickedIndex + 1 < lines.count
+                        ? (lines[clickedIndex + 1].lastNonWhitespaceColumn ?? -1)
+                        : -1
+                    logResolve(
+                        outcome: "rejected", reason: "noCandidate", directionsTried: directionsTried,
+                        gridColumns: snapshot.columns,
+                        clickedLastCol: clickedLine.lastNonWhitespaceColumn ?? -1,
+                        prevLastCol: previousLastCol,
+                        nextLastCol: nextLastCol,
+                        evaluatorReason: resolution.evaluatorOutcome?.diagnosticName ?? "unavailable"
+                    )
                 }
 #endif
                 return nil
