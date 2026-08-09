@@ -28,15 +28,17 @@ struct TerminalRowCellLayout: Sendable, Equatable {
     /// (e) accompanied by the per-entry measurement record below. Do not add
     /// an unmeasured character here.
     ///
-    /// Measurement record: Ghostty commit `fc41fac364138c8b25fba1d32c179c76e785d7fe`,
-    /// 2026-08-08, `ghostty/src/unicode/main.zig`'s `codepointWidth()` exercised
-    /// by the submodule's `zig build test` measurement harness.
+    /// Measurement record: the parent-pinned Ghostty commit
+    /// `abcf5697d4fcd05e29a83ccfc090d6e234952849`, measured on 2026-08-09 in a
+    /// temporary checkout with `ghostty/src/unicode/main.zig`'s
+    /// `codepointWidth()` exercised by the submodule's `zig build test`
+    /// measurement harness.
     static let measuredNarrowScalarMetadata: [WidthMeasurement] = [
-        WidthMeasurement(scalar: "\u{2022}", ghosttyCommit: "fc41fac364138c8b25fba1d32c179c76e785d7fe", measuredOn: "2026-08-08", method: "ghostty/src/unicode/main.zig codepointWidth() via zig build test"),
-        WidthMeasurement(scalar: "\u{25CF}", ghosttyCommit: "fc41fac364138c8b25fba1d32c179c76e785d7fe", measuredOn: "2026-08-08", method: "ghostty/src/unicode/main.zig codepointWidth() via zig build test"),
-        WidthMeasurement(scalar: "\u{25A0}", ghosttyCommit: "fc41fac364138c8b25fba1d32c179c76e785d7fe", measuredOn: "2026-08-08", method: "ghostty/src/unicode/main.zig codepointWidth() via zig build test"),
-        WidthMeasurement(scalar: "\u{25CB}", ghosttyCommit: "fc41fac364138c8b25fba1d32c179c76e785d7fe", measuredOn: "2026-08-08", method: "ghostty/src/unicode/main.zig codepointWidth() via zig build test"),
-        WidthMeasurement(scalar: "\u{2B24}", ghosttyCommit: "fc41fac364138c8b25fba1d32c179c76e785d7fe", measuredOn: "2026-08-08", method: "ghostty/src/unicode/main.zig codepointWidth() via zig build test"),
+        WidthMeasurement(scalar: "\u{2022}", ghosttyCommit: "abcf5697d4fcd05e29a83ccfc090d6e234952849", measuredOn: "2026-08-09", method: "ghostty/src/unicode/main.zig codepointWidth() via zig build test"),
+        WidthMeasurement(scalar: "\u{25CF}", ghosttyCommit: "abcf5697d4fcd05e29a83ccfc090d6e234952849", measuredOn: "2026-08-09", method: "ghostty/src/unicode/main.zig codepointWidth() via zig build test"),
+        WidthMeasurement(scalar: "\u{25A0}", ghosttyCommit: "abcf5697d4fcd05e29a83ccfc090d6e234952849", measuredOn: "2026-08-09", method: "ghostty/src/unicode/main.zig codepointWidth() via zig build test"),
+        WidthMeasurement(scalar: "\u{25CB}", ghosttyCommit: "abcf5697d4fcd05e29a83ccfc090d6e234952849", measuredOn: "2026-08-09", method: "ghostty/src/unicode/main.zig codepointWidth() via zig build test"),
+        WidthMeasurement(scalar: "\u{2B24}", ghosttyCommit: "abcf5697d4fcd05e29a83ccfc090d6e234952849", measuredOn: "2026-08-09", method: "ghostty/src/unicode/main.zig codepointWidth() via zig build test"),
     ]
 
     private static let measuredNarrowScalars = Set(measuredNarrowScalarMetadata.map(\.scalar))
