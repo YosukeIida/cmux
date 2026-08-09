@@ -98,6 +98,15 @@ public actor ExternalHoverWorkService {
     /// of a source-shape inspection of `resolveFully` itself.
     public typealias ReadMetricsCalculator = @Sendable (String) -> ExternalHoverReadMetrics
 
+#if DEBUG
+    /// Test-only seam for proving that the diagnostics gate selects the
+    /// intended resolver API. This is compiled out of Release builds.
+    enum DebugResolutionPath: Sendable {
+        case candidateOnly
+        case structuredOutcome
+    }
+#endif
+
     /// Bounded per-drain capacity — matches the Zig ring's own fixed
     /// capacity (64), so one drain call always empties the ring in a
     /// single round-trip under normal (non-pathological) hover rates.
@@ -166,6 +175,9 @@ public actor ExternalHoverWorkService {
     private let surfaceSerialRegistry: ExternalHoverSurfaceSerialRegistry
 
     private var cachesByLifetime: [RuntimeSurfaceLifetimeID: ExternalHoverCandidateCache] = [:]
+#if DEBUG
+    private var debugResolutionPathObserver: (@Sendable (DebugResolutionPath) -> Void)?
+#endif
     /// The highest `requestGeneration` seen for each lifetime, updated
     /// unconditionally at the START of every `process(_:)` call — this is
     /// an ADDITIONAL defense against an out-of-order actor-queue arrival
@@ -194,6 +206,15 @@ public actor ExternalHoverWorkService {
     func debugPreviousDroppedCount(for lifetimeID: RuntimeSurfaceLifetimeID) -> UInt64? {
         droppedCountTracker.debugPreviousDroppedCount(for: lifetimeID)
     }
+
+#if DEBUG
+    /// Test-only observer for the resolver path selected by `resolveFully`.
+    func debugSetResolutionPathObserver(
+        _ observer: (@Sendable (DebugResolutionPath) -> Void)?
+    ) {
+        debugResolutionPathObserver = observer
+    }
+#endif
 
     public init(
         teardownCoordinator: TerminalSurfaceRuntimeTeardownCoordinator,
@@ -599,11 +620,31 @@ public actor ExternalHoverWorkService {
             // with `purpose: .hover` so it can never reach the conservative
             // click-only fallback.
             directionsTried = seed.directions.count
-            let resolution = resolver.resolveWrappedCandidateWithOutcome(
+            var candidate: TerminalWrappedPathResolution?
+#if DEBUG
+            var evaluatorOutcome: TerminalWrappedResolutionOutcome?
+            if diagnosticsOn {
+                debugResolutionPathObserver?(.structuredOutcome)
+                let resolution = resolver.resolveWrappedCandidateWithOutcome(
+                    seed: seed, rows: lines, clickedIndex: clickedIndex, columns: snapshot.columns, cwd: request.cwd,
+                    purpose: .hover
+                )
+                candidate = resolution.candidate
+                evaluatorOutcome = resolution.evaluatorOutcome
+            } else {
+                debugResolutionPathObserver?(.candidateOnly)
+                candidate = resolver.resolveWrappedCandidate(
+                    seed: seed, rows: lines, clickedIndex: clickedIndex, columns: snapshot.columns, cwd: request.cwd,
+                    purpose: .hover
+                )
+            }
+#else
+            candidate = resolver.resolveWrappedCandidate(
                 seed: seed, rows: lines, clickedIndex: clickedIndex, columns: snapshot.columns, cwd: request.cwd,
                 purpose: .hover
             )
-            guard let candidate = resolution.candidate else {
+#endif
+            guard let candidate else {
 #if DEBUG
                 if diagnosticsOn {
                     let previousLastCol = clickedIndex > 0
@@ -618,7 +659,7 @@ public actor ExternalHoverWorkService {
                         clickedLastCol: clickedLine.lastNonWhitespaceColumn ?? -1,
                         prevLastCol: previousLastCol,
                         nextLastCol: nextLastCol,
-                        evaluatorReason: resolution.evaluatorOutcome?.diagnosticName ?? "unavailable"
+                        evaluatorReason: evaluatorOutcome?.diagnosticName ?? "unavailable"
                     )
                 }
 #endif

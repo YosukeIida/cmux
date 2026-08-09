@@ -3,7 +3,7 @@ import Foundation
 import GhosttyKit
 import os
 import Testing
-import CmuxTerminalCore
+@testable import CmuxTerminalCore
 @testable import CmuxTerminal
 
 @Suite struct ExternalHoverWorkServiceTests {
@@ -110,8 +110,12 @@ import CmuxTerminalCore
         // then discarded before logging".
         var metricsCalls = 0
         var lastMetrics: ExternalHoverReadMetrics?
+#if DEBUG
         var candidateOnlyResolutionCalls = 0
         var structuredOutcomeResolutionCalls = 0
+        var windowPreparationCalls = 0
+        var evaluatorCalls = 0
+#endif
     }
 
     private func makeRequest(
@@ -152,6 +156,7 @@ import CmuxTerminalCore
     private func makeService(
         teardownCoordinator: TerminalSurfaceRuntimeTeardownCoordinator,
         counts: CallCounts,
+        resolver: TerminalPathResolver? = nil,
         onRead: (@Sendable () -> Void)? = nil,
         setterResult: HoverActivationTokenValue? = HoverActivationTokenValue(bits: (1, 1, 1, 1)),
         drainDiagnostics: @escaping ExternalHoverWorkService.DrainDiagnostics = { _, _ in (entries: [], droppedCountCumulative: 0) },
@@ -174,7 +179,7 @@ import CmuxTerminalCore
     ) -> ExternalHoverWorkService {
         ExternalHoverWorkService(
             teardownCoordinator: teardownCoordinator,
-            resolver: TerminalPathResolver(fileExists: { $0 == Self.existingPath }),
+            resolver: resolver ?? TerminalPathResolver(fileExists: { $0 == Self.existingPath }),
             readPhysicalRows: { _, topRow, rowCount, expectedColumns, _ in
                 counts.reads += 1
                 onRead?()
@@ -1066,6 +1071,7 @@ import CmuxTerminalCore
         #expect(counts.drainCalls == 0, "gate OFF must never drain on the render-trigger path either")
     }
 
+#if DEBUG
     /// Review B1 — the diagnostics gate must choose the cheap candidate-only
     /// resolver in the normal path. With diagnostics enabled, the same
     /// fixture may use the structured outcome path for logging, but it must
@@ -1093,11 +1099,27 @@ import CmuxTerminalCore
 
         let offMailboxCoordinator = Self.makeCoordinator()
         let onMailboxCoordinator = Self.makeCoordinator()
+
+        func instrumentedResolver(for counts: CallCounts) -> TerminalPathResolver {
+            var resolver = TerminalPathResolver(fileExists: { $0 == Self.existingPath })
+            resolver.debugSetResolutionObserver { step in
+                switch step {
+                case .windowPrepared:
+                    counts.windowPreparationCalls += 1
+                case .evaluatorInvoked:
+                    counts.evaluatorCalls += 1
+                }
+            }
+            return resolver
+        }
+
         let offService = makeService(
-            teardownCoordinator: offTeardownCoordinator, counts: offCounts, diagnosticsEnabled: { false }
+            teardownCoordinator: offTeardownCoordinator, counts: offCounts,
+            resolver: instrumentedResolver(for: offCounts), diagnosticsEnabled: { false }
         )
         let onService = makeService(
-            teardownCoordinator: onTeardownCoordinator, counts: onCounts, diagnosticsEnabled: { true }
+            teardownCoordinator: onTeardownCoordinator, counts: onCounts,
+            resolver: instrumentedResolver(for: onCounts), diagnosticsEnabled: { true }
         )
 
         await offService.debugSetResolutionPathObserver { path in
@@ -1130,10 +1152,15 @@ import CmuxTerminalCore
         #expect(offCounts.structuredOutcomeResolutionCalls == 0)
         #expect(onCounts.candidateOnlyResolutionCalls == 0)
         #expect(onCounts.structuredOutcomeResolutionCalls == 1)
+        #expect(offCounts.windowPreparationCalls == 1, "gate OFF must prepare one evaluation window")
+        #expect(offCounts.evaluatorCalls == 1, "gate OFF must evaluate once")
+        #expect(onCounts.windowPreparationCalls == 1, "structured outcome must prepare one evaluation window")
+        #expect(onCounts.evaluatorCalls == 1, "structured outcome must evaluate once")
         #expect(offCounts.setterCalls == onCounts.setterCalls, "gate choice must preserve acceptance")
         #expect(offCounts.lastSetterText == onCounts.lastSetterText, "gate choice must preserve candidate text")
         #expect(offCounts.lastSetterRanges == onCounts.lastSetterRanges, "gate choice must preserve cell ranges")
     }
+#endif
 
     /// Review round2 B4 — completion condition #5: with the injected gate
     /// ON, `resolveFully`'s `stage=read` line must appear via the REAL
