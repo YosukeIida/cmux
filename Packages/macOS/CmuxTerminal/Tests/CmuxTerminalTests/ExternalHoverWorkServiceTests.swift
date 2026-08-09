@@ -110,6 +110,8 @@ import CmuxTerminalCore
         // then discarded before logging".
         var metricsCalls = 0
         var lastMetrics: ExternalHoverReadMetrics?
+        var candidateOnlyResolutionCalls = 0
+        var structuredOutcomeResolutionCalls = 0
     }
 
     private func makeRequest(
@@ -1062,6 +1064,75 @@ import CmuxTerminalCore
             coordinator: mailboxCoordinator
         )
         #expect(counts.drainCalls == 0, "gate OFF must never drain on the render-trigger path either")
+    }
+
+    /// Review B1 — the diagnostics gate must choose the cheap candidate-only
+    /// resolver in the normal path. With diagnostics enabled, the same
+    /// fixture may use the structured outcome path for logging, but it must
+    /// resolve to the identical candidate and cell ranges. The observer is
+    /// an executable DEBUG seam: this test does not infer the selected path
+    /// from log absence or source shape.
+    @Test func diagnosticsGateSelectsCandidateOnlyPathOffAndStructuredPathOnWithSameParity() async {
+        let offTeardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let onTeardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let offCounts = CallCounts()
+        let onCounts = CallCounts()
+        let offLifetimeID = Self.makeLifetime()
+        let onLifetimeID = Self.makeLifetime()
+        let offSurface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        let onSurface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer {
+            offSurface.deallocate()
+            onSurface.deallocate()
+        }
+
+        let offMirror = HoverCallbackMirror()
+        let onMirror = HoverCallbackMirror()
+        offMirror.publish(.init(lifetimeID: offLifetimeID, hoverEventID: 1, eligible: true, visible: true))
+        onMirror.publish(.init(lifetimeID: onLifetimeID, hoverEventID: 1, eligible: true, visible: true))
+
+        let offMailboxCoordinator = Self.makeCoordinator()
+        let onMailboxCoordinator = Self.makeCoordinator()
+        let offService = makeService(
+            teardownCoordinator: offTeardownCoordinator, counts: offCounts, diagnosticsEnabled: { false }
+        )
+        let onService = makeService(
+            teardownCoordinator: onTeardownCoordinator, counts: onCounts, diagnosticsEnabled: { true }
+        )
+
+        await offService.debugSetResolutionPathObserver { path in
+            switch path {
+            case .candidateOnly:
+                offCounts.candidateOnlyResolutionCalls += 1
+            case .structuredOutcome:
+                offCounts.structuredOutcomeResolutionCalls += 1
+            }
+        }
+        await onService.debugSetResolutionPathObserver { path in
+            switch path {
+            case .candidateOnly:
+                onCounts.candidateOnlyResolutionCalls += 1
+            case .structuredOutcome:
+                onCounts.structuredOutcomeResolutionCalls += 1
+            }
+        }
+
+        await offService.submit(makeRequest(
+            lifetimeID: offLifetimeID, mirror: offMirror, coordinator: offMailboxCoordinator,
+            surface: offSurface, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 1
+        )).value
+        await onService.submit(makeRequest(
+            lifetimeID: onLifetimeID, mirror: onMirror, coordinator: onMailboxCoordinator,
+            surface: onSurface, cell: ExternalHoverGridCell(row: 5, column: 0), requestGeneration: 1
+        )).value
+
+        #expect(offCounts.candidateOnlyResolutionCalls == 1)
+        #expect(offCounts.structuredOutcomeResolutionCalls == 0)
+        #expect(onCounts.candidateOnlyResolutionCalls == 0)
+        #expect(onCounts.structuredOutcomeResolutionCalls == 1)
+        #expect(offCounts.setterCalls == onCounts.setterCalls, "gate choice must preserve acceptance")
+        #expect(offCounts.lastSetterText == onCounts.lastSetterText, "gate choice must preserve candidate text")
+        #expect(offCounts.lastSetterRanges == onCounts.lastSetterRanges, "gate choice must preserve cell ranges")
     }
 
     /// Review round2 B4 — completion condition #5: with the injected gate
