@@ -1765,25 +1765,49 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
             )
         )
         #expect(resolution.path == expectedPath)
-        #expect(resolution.cellSpans == .unavailableNonASCIIRow)
+        #expect(resolution.cellSpans == .available([
+            TerminalWrappedPathCellSpan(
+                rowOffsetFromClicked: 0,
+                startColumn: 2,
+                endColumn: clickedRow.count
+            ),
+            TerminalWrappedPathCellSpan(
+                rowOffsetFromClicked: 1,
+                startColumn: 0,
+                endColumn: nextRow.count
+            ),
+        ]))
     }
 
-    @Test func hoverNeverUsesTheLeadingRowTextOnlyFallback() {
+    @Test func hoverUsesTheVerifiedBulletLeadingRowFallbackWithExactCellSpans() throws {
         let cwd = "/tmp/leading-row"
         let clickedRow = "● research/docs/notes/2026-07-31_key_cost_volume_price"
         let nextRow = "_and_probability_floor.md"
         let expectedPath = cwd + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
         let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
 
-        #expect(
+        let resolution = try #require(
             resolver.resolveTextOnlyLeadingRowFallback(
                 clickedRow: clickedRow,
                 column: 12,
                 nextRow: nextRow,
                 cwd: cwd,
                 purpose: .hover
-            ) == nil
+            )
         )
+        #expect(resolution.path == expectedPath)
+        #expect(resolution.cellSpans == .available([
+            TerminalWrappedPathCellSpan(
+                rowOffsetFromClicked: 0,
+                startColumn: 2,
+                endColumn: clickedRow.count
+            ),
+            TerminalWrappedPathCellSpan(
+                rowOffsetFromClicked: 1,
+                startColumn: 0,
+                endColumn: nextRow.count
+            ),
+        ]))
     }
 
     @Test func leadingRowFallbackRejectsMultiplePathShapedBodyTokens() {
@@ -1855,6 +1879,93 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
                 nextRow: nextRow,
                 cwd: cwd,
                 purpose: .click
+            ) == nil
+        )
+    }
+
+    @Test func verifiedBulletWithVariationSelectorStaysConservativeAndClickOnly() throws {
+        let cwd = "/tmp/leading-row"
+        let clickedRow = "●︎ research/docs/price"
+        let nextRow = ".md"
+        let expectedPath = cwd + "/research/docs/price.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
+
+        let clickResolution = try #require(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 4,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .click
+            )
+        )
+        #expect(clickResolution.path == expectedPath)
+        #expect(clickResolution.cellSpans == .unavailableNonASCIIRow)
+        #expect(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 4,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .hover
+            ) == nil
+        )
+    }
+
+    @Test func CJKPrefixStaysConservativeAndClickOnly() throws {
+        let cwd = "/tmp/leading-row"
+        let clickedRow = "エラー: /tmp/foo"
+        let nextRow = ".md"
+        let expectedPath = "/tmp/foo.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
+
+        let clickResolution = try #require(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 8,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .click
+            )
+        )
+        #expect(clickResolution.path == expectedPath)
+        #expect(clickResolution.cellSpans == .unavailableNonASCIIRow)
+        #expect(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 8,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .hover
+            ) == nil
+        )
+    }
+
+    @Test func tabInBodyStaysConservativeAndClickOnly() throws {
+        let cwd = "/tmp/leading-row"
+        let clickedRow = "● research/docs/price\t"
+        let nextRow = ".md"
+        let expectedPath = cwd + "/research/docs/price.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([expectedPath]))
+
+        let clickResolution = try #require(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 2,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .click
+            )
+        )
+        #expect(clickResolution.path == expectedPath)
+        #expect(clickResolution.cellSpans == .unavailableNonASCIIRow)
+        #expect(
+            resolver.resolveTextOnlyLeadingRowFallback(
+                clickedRow: clickedRow,
+                column: 2,
+                nextRow: nextRow,
+                cwd: cwd,
+                purpose: .hover
             ) == nil
         )
     }

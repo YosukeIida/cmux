@@ -140,9 +140,9 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         #expect(candidateFromRow1(row1: "/bar/", geometry: nil) == nil)
     }
 
-    // final-spec §3.1: the existing bug A exception must NOT extend to
-    // multiple rows even once a `geometry` value is passed — mixing the
-    // two dispositions is explicitly forbidden (§3.2's closing note).
+    // Existing 2-row bug A behavior remains unchanged for the ordinary
+    // non-explicit-slash fixture below; the explicit trailing-slash
+    // disposition has a separate multi-row rule pinned by the next test.
     @Test("The existing trailing-`/`-seam bug A exception stays adjacent-only even with geometry supplied")
     func explicitTrailingSlashSeamBypassStaysAdjacentOnlyEvenWithGeometry() throws {
         let cwd = "/tmp"
@@ -178,10 +178,9 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
     // itself row-locally resolves AND ends with `/`, so `wrappedPathSeed`
     // produces `.explicitTrailingSlashSeamBypass`. Both the 2-row
     // (adjacent) and a longer, DOMINATING 3-row candidate exist on disk
-    // with both internal boundaries full — final-spec §3.1 requires the
-    // disposition alone to keep this adjacent-only, never letting the
-    // longer span override it.
-    @Test("`.explicitTrailingSlashSeamBypass` stays adjacent-only even when a dominating 3-row candidate also exists")
+    // with both internal boundaries full — the revised rule permits the
+    // longer span when its leading boundary is the legacy slash seam.
+    @Test("`.explicitTrailingSlashSeamBypass` adopts a dominating 3-row candidate when its leading slash seam is valid")
     func explicitTrailingSlashSeamBypassRejectsADominatingThreeRowCandidate() throws {
         let cwd = "/tmp/b2"
         let rowDocs = "docs/"
@@ -206,7 +205,39 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         // if the disposition didn't bound the search first.
         let window = try #require(TerminalPhysicalRowWindow(rows: rows, clickedIndex: 0, columns: 5))
         let candidate = resolver.resolveWrappedCandidate(seed: seed, window: window, cwd: cwd, geometry: geometry)
-        #expect(candidate?.path == adjacentCandidate)
+        #expect(candidate?.path == dominatingThreeRowCandidate)
+    }
+
+    // R8 precondition from impl-request-bullet-width-and-slash-multirow-8810:
+    // the continuation-side click already resolves the exact four-row
+    // fixture before the leading-row bounds change. This test is intentionally
+    // present in the test-only commit and must pass before production code is
+    // changed; if it fails, the design requires stopping for clarification.
+    @Test("R8: the exact slash-terminated fixture resolves from its second row before the scope change")
+    func r8SlashTerminatedFixtureContinuationClickResolvesBeforeScopeChange() throws {
+        let rows = [
+            "- html: /Users/yosuke/workspace/github.com/",
+            "TMLlaboratory/s-code/research/docs/notes/20",
+            "26-07-31_scaffold_kl_foundations_and_measur",
+            "ement_limits.html",
+        ]
+        let expected = "/Users/yosuke/workspace/github.com/TMLlaboratory/s-code/research/docs/notes/2026-07-31_scaffold_kl_foundations_and_measurement_limits.html"
+        let resolver = TerminalPathResolver(fileExists: existsIn([expected]))
+        let seed = try #require(
+            resolver.wrappedPathSeed(in: rows[1], column: 0, cwd: "/tmp", columns: rows[0].count)
+        )
+        let window = try #require(
+            TerminalPhysicalRowWindow(rows: rows, clickedIndex: 1, columns: rows[0].count)
+        )
+        let candidate = resolver.resolveWrappedCandidate(
+            seed: seed, window: window, cwd: "/tmp", geometry: TerminalWrapGeometry(fullnessTolerance: 0)
+        )
+        #expect(candidate?.path == expected)
+        guard case .available(let spans) = candidate?.cellSpans else {
+            Issue.record("R8 continuation click should expose the full cell span")
+            return
+        }
+        #expect(Set(spans.map { 1 + $0.rowOffsetFromClicked }) == [0, 1, 2, 3])
     }
 
     // design-next-round-bundle-8810.md §1 rule 2 — the click-only
