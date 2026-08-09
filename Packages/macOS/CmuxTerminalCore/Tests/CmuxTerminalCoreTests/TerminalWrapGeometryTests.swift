@@ -140,6 +140,112 @@ private func existsIn(_ existingPaths: Set<String>) -> @Sendable (String) -> Boo
         #expect(candidateFromRow1(row1: "/bar/", geometry: nil) == nil)
     }
 
+    /// The exact capture-pane fixture from the confirmed symptom-3 repro:
+    /// all three rows are preserved byte-for-byte, including two leading
+    /// spaces on the continuation rows. The first row's `s-code` prefix is
+    /// deliberately an existing path so the row-3 click exercises the
+    /// fragment-alone guard bypass licensed by the mirror slash seam.
+    @Test("The captured indented mirror-slash fixture resolves from every row and through hover")
+    func capturedIndentedMirrorSlashFixtureResolvesFromEveryRowAndHover() throws {
+        let rows = [
+            "  - md: /Users/yosuke/workspace/github.com/TMLlaboratory/s-code",
+            "  /research/docs/notes/2026-07-31_key_cost_volume_price_and_pro",
+            "  bability_floor.md",
+        ]
+        #expect(rows.map(\.count) == [63, 63, 19])
+        let cwd = "/Users/yosuke/workspace/github.com/TMLlaboratory/s-code"
+        let prefix = "/Users/yosuke/workspace/github.com/TMLlaboratory/s-code"
+        let expected = prefix + "/research/docs/notes/2026-07-31_key_cost_volume_price_and_probability_floor.md"
+        let resolver = TerminalPathResolver(fileExists: existsIn([prefix, expected]))
+        let geometry = try #require(TerminalWrapGeometry(fullnessTolerance: 0))
+        let expectedSpans: Set<[Int]> = [
+            [0, 8, 63],
+            [1, 2, 63],
+            [2, 2, 19],
+        ]
+
+        func resolve(clickedIndex: Int) throws -> (click: TerminalWrappedPathResolution, hover: TerminalWrappedPathResolution) {
+            let clickColumn = clickedIndex == 0 ? 8 : 2
+            let seed = try #require(
+                resolver.wrappedPathSeed(in: rows[clickedIndex], column: clickColumn, cwd: cwd, columns: 63)
+            )
+            let window = try #require(
+                TerminalPhysicalRowWindow(rows: rows, clickedIndex: clickedIndex, columns: 63)
+            )
+            let click = try #require(
+                resolver.resolveWrappedCandidate(seed: seed, window: window, cwd: cwd, geometry: geometry)
+            )
+            let hover = try #require(
+                resolver.resolveWrappedCandidate(
+                    seed: seed, rows: rows, clickedIndex: clickedIndex, columns: 63, cwd: cwd, purpose: .hover
+                )
+            )
+            return (click: click, hover: hover)
+        }
+
+        func absoluteSpans(_ resolution: TerminalWrappedPathResolution, clickedIndex: Int) -> Set<[Int]> {
+            guard case .available(let spans) = resolution.cellSpans else {
+                Issue.record("captured fixture must expose exact cell spans")
+                return []
+            }
+            return Set(spans.map { span in
+                [clickedIndex + span.rowOffsetFromClicked, span.startColumn, span.endColumn]
+            })
+        }
+
+        for clickedIndex in rows.indices {
+            let resolutions = try resolve(clickedIndex: clickedIndex)
+            #expect(resolutions.click.path == expected)
+            #expect(resolutions.hover.path == expected)
+            #expect(absoluteSpans(resolutions.click, clickedIndex: clickedIndex) == expectedSpans)
+            #expect(absoluteSpans(resolutions.hover, clickedIndex: clickedIndex) == expectedSpans)
+        }
+
+        // The existing unindented `/` fixture remains a valid col-0 seam.
+        let unindentedRows = ["foo", "/bar/", "baz.md"]
+        let unindentedResolver = TerminalPathResolver(fileExists: existsIn(["/tmp/foo", "/tmp/foo/bar/baz.md"]))
+        let unindentedSeed = try #require(
+            unindentedResolver.wrappedPathSeed(in: unindentedRows[1], column: 0, cwd: "/tmp", columns: 3)
+        )
+        let unindentedWindow = try #require(
+            TerminalPhysicalRowWindow(rows: unindentedRows, clickedIndex: 1, columns: 3)
+        )
+        #expect(
+            unindentedResolver.resolveWrappedCandidate(
+                seed: unindentedSeed, window: unindentedWindow, cwd: "/tmp", geometry: geometry
+            )?.path == "/tmp/foo/bar/baz.md"
+        )
+
+        // Indentation beyond the shared extractor bound remains fail-closed.
+        let overIndentedRows = ["foo", String(repeating: " ", count: 17) + "/bar/", "baz.md"]
+        let overIndentedResolver = TerminalPathResolver(fileExists: existsIn(["/tmp/foo", "/tmp/foo/bar/baz.md"]))
+        #expect(overIndentedRows[1].leadingContinuationFragmentWithRange(maxIndentation: 16) == nil)
+        let overIndentedSeed = TerminalWrappedPathSeed(
+            directions: [.previous], token: "/bar/", tokenStartColumn: 17, tokenEndColumn: 22,
+            disposition: .noRowLocalHit
+        )
+        let overIndentedWindow = try #require(
+            TerminalPhysicalRowWindow(rows: overIndentedRows, clickedIndex: 1, columns: 3)
+        )
+        #expect(
+            overIndentedResolver
+                .resolveWrappedCandidate(seed: overIndentedSeed, window: overIndentedWindow, cwd: "/tmp", geometry: geometry) == nil
+        )
+
+        // A non-ASCII lower row must fail at the seam itself, before the
+        // later cell-column extractor reports that it cannot evaluate it.
+        let nonASCIIRows = ["foo", "/研究", "baz.md"]
+        let nonASCIIResolver = TerminalPathResolver(fileExists: existsIn(["/tmp/foo", "/tmp/foo/研究"]))
+        let nonASCIISeed = try #require(
+            nonASCIIResolver.wrappedPathSeed(in: nonASCIIRows[0], column: 0, cwd: "/tmp", columns: 3)
+        )
+        let nonASCIIOutcome = nonASCIIResolver.resolveWrappedCandidateWithOutcome(
+            seed: nonASCIISeed, rows: nonASCIIRows, clickedIndex: 0, columns: 3, cwd: "/tmp", purpose: .hover
+        )
+        #expect(nonASCIIOutcome.candidate == nil)
+        #expect(nonASCIIOutcome.evaluatorOutcome?.diagnosticName == "rowLocalPriorityBypass")
+    }
+
     // Existing 2-row bug A behavior remains unchanged for the ordinary
     // non-explicit-slash fixture below; the explicit trailing-slash
     // disposition has a separate multi-row rule pinned by the next test.
