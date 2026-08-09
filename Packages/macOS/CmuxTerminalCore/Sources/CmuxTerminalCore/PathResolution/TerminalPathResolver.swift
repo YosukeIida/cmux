@@ -1831,7 +1831,9 @@ public struct TerminalPathResolver: Sendable {
             guard oracle.evaluateBoundary(upperRow: upperRow, lowerRow: lowerRow, columns: window.columns) == .full else {
                 return false
             }
-            return lowerRow.first == "/"
+            return lowerRow.leadingContinuationFragmentWithRange(
+                maxIndentation: Self.maxContinuationIndentation
+            )?.fragment.hasPrefix("/") == true
         }
 
         // final-spec §4.1: derive every row's canonical contribution from
