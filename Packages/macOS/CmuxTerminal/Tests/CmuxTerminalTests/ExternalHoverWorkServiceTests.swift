@@ -1883,4 +1883,69 @@ import CmuxTerminalCore
         #expect(counts.reads == 1, "the read itself must still happen — only the resolved candidate is rejected")
         #expect(counts.setterCalls == 0)
     }
+
+    @Test func nonFullWindowResolveLogIncludesGeometryAndEvaluatorReason() async throws {
+        let teardownCoordinator = TerminalSurfaceRuntimeTeardownCoordinator()
+        let counts = CallCounts()
+        let cwd = "/tmp"
+        let lifetimeID = Self.makeLifetime()
+        let surface = UnsafeMutableRawPointer.allocate(byteCount: 8, alignment: 8)
+        defer { surface.deallocate() }
+        let mirror = HoverCallbackMirror()
+        mirror.publish(.init(lifetimeID: lifetimeID, hoverEventID: 8810, eligible: true, visible: true))
+        let mailboxCoordinator = Self.makeCoordinator()
+        let service = ExternalHoverWorkService(
+            teardownCoordinator: teardownCoordinator,
+            resolver: TerminalPathResolver(fileExists: { $0 == "/tmp/re/search/docs/report.md" }),
+            readPhysicalRows: { _, topRow, rowCount, expectedColumns, expectedViewportRows in
+                counts.reads += 1
+                return ExternalHoverWorkService.coherentPhysicalRowsSnapshot(
+                    rawText: Self.fourRowFixtureRawText(topRow: topRow, rowCount: rowCount),
+                    topRow: topRow, expectedRowCount: rowCount, expectedColumns: expectedColumns,
+                    expectedViewportRows: expectedViewportRows,
+                    metricsBefore: (columns: expectedColumns, rows: expectedViewportRows),
+                    metricsAfter: (columns: expectedColumns, rows: expectedViewportRows)
+                )
+            },
+            callSetter: { _, _, _, _, _, _ in
+                counts.setterCalls += 1
+                return HoverActivationTokenValue(bits: (1, 1, 1, 1))
+            },
+            callClear: { _, _ in counts.clearCalls += 1 },
+            drainDiagnostics: { _, _ in (entries: [], droppedCountCumulative: 0) },
+            diagnosticsEnabled: { true }
+        )
+
+        let startSentinel = "cmux-test-start-" + UUID().uuidString
+        let endSentinel = "cmux-test-end-" + UUID().uuidString
+        logDebugEvent(startSentinel)
+        await service.submit(ExternalHoverWorkRequest(
+            lifetimeID: lifetimeID,
+            surface: surface,
+            requestGeneration: 8810,
+            cell: ExternalHoverGridCell(row: 5, column: 0),
+            viewportRowCount: 10,
+            gridColumns: 80,
+            cwd: cwd,
+            mirror: mirror,
+            coordinator: mailboxCoordinator,
+            surfaceSerial: 8810
+        )).value
+        logDebugEvent(endSentinel)
+
+        let contents = try await Self.waitForLogSentinel(endSentinel)
+        let window = contents[contents.range(of: startSentinel)!.upperBound..<contents.range(of: endSentinel)!.lowerBound]
+        guard let resolveLine = window.components(separatedBy: "\n").first(where: {
+            $0.contains("stage=resolve") && $0.contains("event=8810") && $0.contains("outcome=rejected")
+        }) else {
+            Issue.record("expected a rejected stage=resolve line for the non-full fixture")
+            return
+        }
+        #expect(resolveLine.contains("gridColumns=80"))
+        #expect(resolveLine.contains("clickedLastCol=5"))
+        #expect(resolveLine.contains("prevLastCol=5"))
+        #expect(resolveLine.contains("nextLastCol=5"))
+        #expect(resolveLine.contains("evaluatorReason=fullnessGuardRejected"))
+        #expect(counts.setterCalls == 0)
+    }
 }
