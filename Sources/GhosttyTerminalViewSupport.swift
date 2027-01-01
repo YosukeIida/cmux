@@ -1,5 +1,6 @@
 import AppKit
 import CmuxTerminal
+import CmuxTerminalCore
 import GhosttyKit
 
 final class GhosttyPassthroughVisualEffectView: NSVisualEffectView {
@@ -78,7 +79,25 @@ extension GhosttySurfaceScrollView {
             DispatchQueue.main.async { [weak self] in self?.setLinkHoverURL(url) }
             return
         }
-        linkHoverIndicatorView.setURL(url)
+        nativeLinkHoverURL = url
+        refreshLinkHoverIndicator()
+    }
+
+    func setResolvedPathHoverURL(_ url: String?) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.setResolvedPathHoverURL(url) }
+            return
+        }
+        resolvedPathHoverURL = url
+        refreshLinkHoverIndicator()
+    }
+
+    private func refreshLinkHoverIndicator() {
+        let displayedValue = TerminalLinkHoverDisplayPolicy().displayedValue(
+            nativeLink: nativeLinkHoverURL,
+            resolvedLocalPath: resolvedPathHoverURL
+        )
+        linkHoverIndicatorView.setURL(displayedValue)
     }
 }
 

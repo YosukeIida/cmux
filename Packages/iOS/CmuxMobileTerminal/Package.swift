@@ -24,7 +24,7 @@ let package = Package(
         // The same libghostty the Mac links; iOS feeds raw PTY bytes straight
         // into ghostty_surface_* so the phone runs the identical terminal core.
         .binaryTarget(
-            name: "GhosttyKit",
+            name: "CmuxMobileTerminalGhosttyKit",
             path: "../../../GhosttyKit.xcframework"
         ),
         .target(
@@ -35,7 +35,7 @@ let package = Package(
                 "CmuxMobileDiagnostics",
                 "CmuxMobileSupport",
                 "CmuxMobileTerminalKit",
-                "GhosttyKit",
+                "CmuxMobileTerminalGhosttyKit",
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6),

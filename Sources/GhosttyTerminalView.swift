@@ -3639,17 +3639,20 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         let path: String
         let source: WordPathResolutionSource
         let rawToken: String
+        let cellRanges: [TerminalPathCellRange]
     }
 
     private func makeWordPathResolution(
         path: String,
         source: WordPathResolutionSource,
-        rawToken: String
+        rawToken: String,
+        cellRanges: [TerminalPathCellRange] = []
     ) -> WordPathResolution {
         WordPathResolution(
             path: path,
             source: source,
-            rawToken: rawToken
+            rawToken: rawToken,
+            cellRanges: cellRanges
         )
     }
 
@@ -3836,6 +3839,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     private var keyTables: [String] = []
     fileprivate private(set) var keyboardCopyModeActive = false
     private var wordPathHoverActive = false
+    private var wordPathHoverCellRanges: [TerminalPathCellRange] = []
     private var keyboardCopyModeConsumedKeyUps: Set<UInt16> = []
     private var imeConsumedKeyUps: Set<UInt16> = []
     private var keyboardCopyModeInputState = TerminalKeyboardCopyModeInputState()
@@ -3881,6 +3885,9 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     private var lastDrawableSize: CGSize = .zero
     private var isFindEscapeSuppressionArmed = false
     private var hasPendingLeftMouseRelease = false
+    private var pendingCmuxCommandClickResolution: WordPathResolution?
+    private var pendingCmuxCommandClickPoint: NSPoint?
+    private var pendingCmuxCommandClickModifierFlags: NSEvent.ModifierFlags?
 #if DEBUG
     private var lastSizeSkipSignature: String?
 #endif
@@ -4133,10 +4140,10 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             NotificationCenter.default.removeObserver(windowObserver)
             self.windowObserver = nil
         }
-        // Balance the cursor stack if the view is removed while hover is active
+        // Clear hover state if the view is removed while hover is active; no
+        // stack to balance since the cursor now goes through cursor rects.
         if wordPathHoverActive {
-            wordPathHoverActive = false
-            NSCursor.pop()
+            setWordPathHoverResolution(nil)
         }
 #if DEBUG
         cmuxDebugLog(
@@ -4239,7 +4246,10 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        addCursorRect(bounds, cursor: Self.ghosttyMouseCursor(for: ghosttyMouseShape))
+        let cursor = wordPathHoverActive
+            ? NSCursor.pointingHand
+            : Self.ghosttyMouseCursor(for: ghosttyMouseShape)
+        addCursorRect(bounds, cursor: cursor)
     }
 
     override var isOpaque: Bool { false }
@@ -6225,8 +6235,20 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         )
         updateWordPathHover(
             at: point,
-            cmdHeld: event.modifierFlags.contains(.command),
+            cmdHeld: terminalPathClickAction(for: event.modifierFlags) != nil,
             suppressPathHover: suppressCommandPathHover
+        )
+    }
+
+    private func terminalPathClickAction(
+        for flags: NSEvent.ModifierFlags
+    ) -> TerminalPathClickAction? {
+        let normalized = flags.intersection(.deviceIndependentFlagsMask)
+        return TerminalPathClickActionResolver().action(
+            commandHeld: normalized.contains(.command),
+            shiftHeld: normalized.contains(.shift),
+            optionHeld: normalized.contains(.option),
+            controlHeld: normalized.contains(.control)
         )
     }
 
@@ -6504,7 +6526,34 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         if event.clickCount == 1 {
             ghostty_surface_mouse_pos(surface, eventPoint.x, bounds.height - eventPoint.y, mouseModsFromEvent(event))
         }
-        _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, mouseModsFromEvent(event))
+
+        let suppressCommandPathHover = shouldSuppressCommandPathHover(for: event.modifierFlags)
+        let pathClickAction = terminalPathClickAction(for: event.modifierFlags)
+        let localPathResolution = pathClickAction != nil && event.clickCount == 1 && !suppressCommandPathHover
+            ? resolveWordUnderCursorPath(at: eventPoint)
+            : nil
+        let clickOwner = TerminalCommandClickArbitration().owner(
+            commandHeld: pathClickAction != nil,
+            localPathResolutionSuppressed: suppressCommandPathHover,
+            hasResolvedLocalPath: localPathResolution != nil
+        )
+
+        if clickOwner == .cmuxLocalPath, let localPathResolution {
+            // Defer the complete click to cmux. Forwarding the same physical
+            // click to Ghostty would let a hard-wrapped fragment such as
+            // `b.com/...` open independently before cmux opens the full path.
+            pendingCmuxCommandClickResolution = localPathResolution
+            pendingCmuxCommandClickPoint = eventPoint
+            pendingCmuxCommandClickModifierFlags = event.modifierFlags
+        } else {
+            clearPendingCmuxCommandClick()
+            _ = ghostty_surface_mouse_button(
+                surface,
+                GHOSTTY_MOUSE_PRESS,
+                GHOSTTY_MOUSE_LEFT,
+                mouseModsFromEvent(event)
+            )
+        }
         hasPendingLeftMouseRelease = true
     }
 
@@ -6520,6 +6569,11 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         guard hasPendingLeftMouseRelease, let surface else { return false }
         let eventPoint = convert(event.locationInWindow, from: nil)
         trackMousePointIfUsable(eventPoint)
+        handOffPendingCmuxCommandClickToGhostty(
+            surface: surface,
+            currentPoint: eventPoint,
+            modifierFlags: event.modifierFlags
+        )
         ghostty_surface_mouse_pos(surface, eventPoint.x, bounds.height - eventPoint.y, mouseModsFromEvent(event))
         return true
     }
@@ -6530,9 +6584,90 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         hasPendingLeftMouseRelease = false
         guard let surface else { return false }
         let point = convert(event.locationInWindow, from: nil)
+
+        if let pendingResolution = pendingCmuxCommandClickResolution {
+            let pendingPoint = pendingCmuxCommandClickPoint ?? point
+            let pendingFlags = pendingCmuxCommandClickModifierFlags ?? event.modifierFlags
+            let pendingAction = terminalPathClickAction(for: pendingFlags)
+            clearPendingCmuxCommandClick()
+
+            let suppressCommandPathHover = shouldSuppressCommandPathHover(for: event.modifierFlags)
+            let releasedAction = terminalPathClickAction(for: event.modifierFlags)
+            let releasedResolution = releasedAction != nil && !suppressCommandPathHover
+                ? resolveWordUnderCursorPath(at: point)
+                : nil
+            if let pendingAction,
+               releasedAction == pendingAction,
+               releasedResolution?.path == pendingResolution.path {
+                _ = openResolvedCommandClick(
+                    releasedResolution ?? pendingResolution,
+                    action: pendingAction
+                )
+                return true
+            }
+
+            // A deferred click became a drag or changed targets. Replay the
+            // complete native click pair so Ghostty never observes an unmatched
+            // press/release and normal terminal interaction remains intact.
+            ghostty_surface_mouse_pos(
+                surface,
+                pendingPoint.x,
+                bounds.height - pendingPoint.y,
+                mouseModsFromFlags(pendingFlags)
+            )
+            _ = ghostty_surface_mouse_button(
+                surface,
+                GHOSTTY_MOUSE_PRESS,
+                GHOSTTY_MOUSE_LEFT,
+                mouseModsFromFlags(pendingFlags)
+            )
+            ghostty_surface_mouse_pos(
+                surface,
+                point.x,
+                bounds.height - point.y,
+                mouseModsFromEvent(event)
+            )
+            _ = ghostty_surface_mouse_button(
+                surface,
+                GHOSTTY_MOUSE_RELEASE,
+                GHOSTTY_MOUSE_LEFT,
+                mouseModsFromEvent(event)
+            )
+            return true
+        }
+
         let consumed = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, mouseModsFromEvent(event))
         _ = handleCommandClickRelease(at: point, modifierFlags: event.modifierFlags, ghosttyConsumed: consumed)
         return true
+    }
+
+    private func clearPendingCmuxCommandClick() {
+        pendingCmuxCommandClickResolution = nil
+        pendingCmuxCommandClickPoint = nil
+        pendingCmuxCommandClickModifierFlags = nil
+    }
+
+    private func handOffPendingCmuxCommandClickToGhostty(
+        surface: ghostty_surface_t,
+        currentPoint: NSPoint,
+        modifierFlags: NSEvent.ModifierFlags
+    ) {
+        guard pendingCmuxCommandClickResolution != nil else { return }
+        let downPoint = pendingCmuxCommandClickPoint ?? currentPoint
+        let downFlags = pendingCmuxCommandClickModifierFlags ?? modifierFlags
+        clearPendingCmuxCommandClick()
+        ghostty_surface_mouse_pos(
+            surface,
+            downPoint.x,
+            bounds.height - downPoint.y,
+            mouseModsFromFlags(downFlags)
+        )
+        _ = ghostty_surface_mouse_button(
+            surface,
+            GHOSTTY_MOUSE_PRESS,
+            GHOSTTY_MOUSE_LEFT,
+            mouseModsFromFlags(downFlags)
+        )
     }
 
     /// Attempt to open the word under the mouse cursor as a file path, resolved
@@ -6666,10 +6801,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     ) {
         let hoverWasActive = wordPathHoverActive
         guard cmdHeld, !suppressPathHover else {
-            if wordPathHoverActive {
-                wordPathHoverActive = false
-                NSCursor.pop()
-            }
+            setWordPathHoverResolution(nil)
 #if DEBUG
             if cmdHeld || suppressPathHover || hoverWasActive {
                 runtimeDebugLog(
@@ -6690,15 +6822,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         }
 
         let resolution = resolveWordUnderCursorPath(at: point)
-        if resolution != nil {
-            if !wordPathHoverActive {
-                wordPathHoverActive = true
-                NSCursor.pointingHand.push()
-            }
-        } else if wordPathHoverActive {
-            wordPathHoverActive = false
-            NSCursor.pop()
-        }
+        setWordPathHoverResolution(resolution)
 #if DEBUG
         if cmdHeld || hoverWasActive || wordPathHoverActive || resolution != nil {
             var payload: [String: Any] = [
@@ -6719,6 +6843,64 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             )
         }
 #endif
+    }
+
+    /// Applies interaction, native Ghostty decoration, and the hover label
+    /// from one canonical path resolution. Snapshot resolutions carry exact
+    /// physical cells; native QuickLook resolutions keep Ghostty's own match.
+    private func setWordPathHoverResolution(_ resolution: WordPathResolution?) {
+        let active = resolution != nil
+        let nextRanges = resolution?.source == .snapshot
+            ? (resolution?.cellRanges ?? [])
+            : []
+        let cursorChanged = wordPathHoverActive != active
+        let rangesChanged = wordPathHoverCellRanges != nextRanges
+        wordPathHoverActive = active
+        wordPathHoverCellRanges = nextRanges
+        terminalSurface?.hostedView.setResolvedPathHoverURL(resolution?.path)
+
+        if rangesChanged || cursorChanged {
+            syncGhosttyExternalLinkHover()
+        }
+        if cursorChanged {
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    private func syncGhosttyExternalLinkHover() {
+        guard let surface else { return }
+        guard !wordPathHoverCellRanges.isEmpty else {
+            _ = ghostty_surface_set_external_link_hover(surface, nil, 0)
+            return
+        }
+
+        var nativeRanges: [ghostty_surface_link_cell_range_s] = []
+        nativeRanges.reserveCapacity(wordPathHoverCellRanges.count)
+        for range in wordPathHoverCellRanges {
+            guard let row = UInt16(exactly: range.row),
+                  let startColumn = UInt16(exactly: range.columns.lowerBound),
+                  let endColumn = UInt16(exactly: range.columns.upperBound),
+                  startColumn < endColumn else {
+                _ = ghostty_surface_set_external_link_hover(surface, nil, 0)
+                return
+            }
+            nativeRanges.append(ghostty_surface_link_cell_range_s(
+                row: row,
+                start_column: startColumn,
+                end_column: endColumn
+            ))
+        }
+
+        let accepted = nativeRanges.withUnsafeBufferPointer { buffer in
+            ghostty_surface_set_external_link_hover(
+                surface,
+                buffer.baseAddress,
+                buffer.count
+            )
+        }
+        if !accepted {
+            _ = ghostty_surface_set_external_link_hover(surface, nil, 0)
+        }
     }
 
     private func resolvedWordPathWorkingDirectory(
@@ -6802,19 +6984,23 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         let size = ghostty_surface_size(surface)
         let rows = max(Int(size.rows), 1)
         let cols = max(Int(size.columns), 1)
+        // unwrap: false keeps one line per physical screen row, so
+        // `visibleLines` lines up 1:1 with `rowFromTop` below even when a
+        // path soft-wraps across rows (see ghostty_surface_read_text_no_unwrap).
         let visibleText = TerminalController.shared.readTerminalTextForSnapshot(
             terminalPanel: panel,
-            lineLimit: max(200, rows * 4)
+            lineLimit: max(200, rows * 4),
+            unwrap: false
         ) ?? ""
-        let visibleLines = visibleText.visibleLines(rows: rows)
-        let rowOffset = max(0, rows - visibleLines.count)
+        let visibleLines = visibleText.physicalViewportLines(rows: rows)
         let rowFromTop = max(0, min(rows - 1, viewportOffsetStart / cols))
-        let visibleRow = rowFromTop - rowOffset
+        let visibleRow = rowFromTop
         guard visibleRow >= 0, visibleRow < visibleLines.count else { return nil }
 
         let column = max(0, min(cols - 1, viewportOffsetStart % cols))
         guard let resolution = TerminalPathResolver().resolveVisibleLinePath(
-            visibleLines[visibleRow],
+            lines: visibleLines,
+            visibleRow: visibleRow,
             column: column,
             cwd: cwd
         ) else {
@@ -6824,7 +7010,8 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         return makeWordPathResolution(
             path: resolution.path,
             source: .snapshot,
-            rawToken: resolution.rawToken
+            rawToken: resolution.rawToken,
+            cellRanges: resolution.cellRanges
         )
     }
 
@@ -6842,40 +7029,46 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             return nil
         }
 
-        let size = ghostty_surface_size(surface)
-        let rows = max(Int(size.rows), 1)
-        let cols = max(Int(size.columns), 1)
-        let resolvedCellWidth = cellSize.width > 0 ? cellSize.width : CGFloat(size.cell_width_px)
-        let resolvedCellHeight = cellSize.height > 0 ? cellSize.height : CGFloat(size.cell_height_px)
-        guard resolvedCellWidth > 0, resolvedCellHeight > 0 else { return nil }
+        var nativeGrid = ghostty_surface_grid_metrics_s()
+        guard ghostty_surface_grid_metrics(surface, &nativeGrid) else { return nil }
+        let grid = TerminalGridGeometry(
+            rows: Int(nativeGrid.rows),
+            columns: Int(nativeGrid.columns),
+            cellWidth: nativeGrid.cell_width,
+            cellHeight: nativeGrid.cell_height,
+            leftInset: nativeGrid.padding_left,
+            topInset: nativeGrid.padding_top
+        )
+        guard let cell = grid.cell(
+            atX: Double(point.x),
+            yFromTop: Double(bounds.height - point.y)
+        ) else { return nil }
+        let rows = grid.rows
 
+        // unwrap: false keeps one line per physical screen row, so
+        // `visibleLines` lines up 1:1 with `rowFromTop` below even when a
+        // path soft-wraps across rows (see ghostty_surface_read_text_no_unwrap).
         let visibleText = TerminalController.shared.readTerminalTextForSnapshot(
             terminalPanel: panel,
-            lineLimit: max(200, rows * 4)
+            lineLimit: max(200, rows * 4),
+            unwrap: false
         ) ?? ""
-        let visibleLines = visibleText.visibleLines(rows: rows)
-        let rowOffset = max(0, rows - visibleLines.count)
-        let xInset = max(0, (bounds.width - (CGFloat(cols) * resolvedCellWidth)) / 2)
-        let yInset = max(0, (bounds.height - (CGFloat(rows) * resolvedCellHeight)) / 2)
-
-        let yFromTop = bounds.height - point.y
-        let rowFromTop = max(0, min(rows - 1, Int((yFromTop - yInset) / resolvedCellHeight)))
-        let visibleRow = rowFromTop - rowOffset
+        let visibleLines = visibleText.physicalViewportLines(rows: rows)
+        let visibleRow = cell.row
         guard visibleRow >= 0, visibleRow < visibleLines.count else { return nil }
 
-        let column = max(0, min(cols - 1, Int((point.x - xInset) / resolvedCellWidth)))
         guard let resolution = TerminalPathResolver().resolveVisibleLinePath(
-            visibleLines[visibleRow],
-            column: column,
+            lines: visibleLines,
+            visibleRow: visibleRow,
+            column: cell.column,
             cwd: cwd
-        ) else {
-            return nil
-        }
+        ) else { return nil }
 
         return makeWordPathResolution(
             path: resolution.path,
             source: .snapshot,
-            rawToken: resolution.rawToken
+            rawToken: resolution.rawToken,
+            cellRanges: resolution.cellRanges
         )
     }
 
@@ -6887,11 +7080,11 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     ) -> WordPathResolution? {
         guard let surface else { return nil }
         let suppressCommandPathHover = shouldSuppressCommandPathHover(for: modifierFlags)
-        let cmdHeld = modifierFlags.contains(.command)
+        let pathClickAction = terminalPathClickAction(for: modifierFlags)
         let resolvedPoint = preferredPointerPoint(from: point)
-        guard cmdHeld, !suppressCommandPathHover else {
+        guard let pathClickAction, !suppressCommandPathHover else {
 #if DEBUG
-            if cmdHeld || suppressCommandPathHover {
+            if modifierFlags.contains(.command) || suppressCommandPathHover {
                 runtimeDebugLog(
                     hypothesisID: "h1",
                     name: "command_click_release",
@@ -6992,6 +7185,34 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         )
         #endif
 
+        return openResolvedCommandClick(resolution, action: pathClickAction)
+    }
+
+    @discardableResult
+    private func openResolvedCommandClick(
+        _ resolution: WordPathResolution,
+        action: TerminalPathClickAction = .openInCmux
+    ) -> WordPathResolution {
+        let fileURL = URL(fileURLWithPath: resolution.path)
+
+        switch action {
+        case .openExternally:
+            switch TerminalExternalFileOpenPolicy().destination(
+                pathExtension: fileURL.pathExtension
+            ) {
+            case .systemDefault:
+                _ = NSWorkspace.shared.open(fileURL)
+            case .preferredEditor:
+                PreferredEditorService(defaults: .standard).open(fileURL)
+            }
+            return resolution
+        case .revealInFinder:
+            NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+            return resolution
+        case .openInCmux:
+            break
+        }
+
         // Remote-surface guard runs before shouldRoute so we never stat a local
         // path on the main thread for a remote workspace. When the cmux route
         // is applicable but split creation fails, fall back to the preferred
@@ -7009,7 +7230,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             return resolution
         }
 
-        PreferredEditorService(defaults: .standard).open(URL(fileURLWithPath: resolution.path))
+        PreferredEditorService(defaults: .standard).open(fileURL)
         return resolution
     }
 
@@ -7123,17 +7344,47 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
 
         window?.makeFirstResponder(self)
         ghostty_surface_mouse_pos(surface, clampedPoint.x, bounds.height - clampedPoint.y, mods)
-        let pressHandled = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, mods)
-        let releaseConsumed = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, mods)
-        let resolution = handleCommandClickRelease(
-            at: clampedPoint,
-            modifierFlags: flags,
-            ghosttyConsumed: releaseConsumed
+        let suppressCommandPathHover = shouldSuppressCommandPathHover(for: flags)
+        let localResolution = suppressCommandPathHover
+            ? nil
+            : resolveWordUnderCursorPath(at: clampedPoint)
+        let owner = TerminalCommandClickArbitration().owner(
+            commandHeld: true,
+            localPathResolutionSuppressed: suppressCommandPathHover,
+            hasResolvedLocalPath: localResolution != nil
         )
+
+        let pressHandled: Bool
+        let releaseConsumed: Bool
+        let resolution: WordPathResolution?
+        if owner == .cmuxLocalPath, let localResolution {
+            pressHandled = false
+            releaseConsumed = false
+            resolution = openResolvedCommandClick(localResolution)
+        } else {
+            pressHandled = ghostty_surface_mouse_button(
+                surface,
+                GHOSTTY_MOUSE_PRESS,
+                GHOSTTY_MOUSE_LEFT,
+                mods
+            )
+            releaseConsumed = ghostty_surface_mouse_button(
+                surface,
+                GHOSTTY_MOUSE_RELEASE,
+                GHOSTTY_MOUSE_LEFT,
+                mods
+            )
+            resolution = handleCommandClickRelease(
+                at: clampedPoint,
+                modifierFlags: flags,
+                ghosttyConsumed: releaseConsumed
+            )
+        }
 
         var payload: [String: Any] = [
             "pressHandled": pressHandled ? "1" : "0",
             "releaseConsumed": releaseConsumed ? "1" : "0",
+            "owner": owner == .cmuxLocalPath ? "cmuxLocalPath" : "ghostty",
         ]
         if let resolution {
             payload["openedPath"] = resolution.path
@@ -7423,7 +7674,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         )
         updateWordPathHover(
             at: eventPoint,
-            cmdHeld: event.modifierFlags.contains(.command),
+            cmdHeld: terminalPathClickAction(for: event.modifierFlags) != nil,
             suppressPathHover: suppressCommandPathHover
         )
     }
@@ -7446,7 +7697,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         )
         updateWordPathHover(
             at: eventPoint,
-            cmdHeld: event.modifierFlags.contains(.command),
+            cmdHeld: terminalPathClickAction(for: event.modifierFlags) != nil,
             suppressPathHover: suppressCommandPathHover
         )
     }
@@ -7469,10 +7720,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     }
 
     override func mouseExited(with event: NSEvent) {
-        if wordPathHoverActive {
-            wordPathHoverActive = false
-            NSCursor.pop()
-        }
+        setWordPathHoverResolution(nil)
         guard let surface = surface else { return }
         if NSEvent.pressedMouseButtons != 0 {
             return
@@ -7484,6 +7732,11 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
         guard let surface = surface else { return }
         let eventPoint = convert(event.locationInWindow, from: nil)
         trackMousePointIfUsable(eventPoint)
+        handOffPendingCmuxCommandClickToGhostty(
+            surface: surface,
+            currentPoint: eventPoint,
+            modifierFlags: event.modifierFlags
+        )
         // Forward the raw drag coordinates, including out-of-bounds positions.
         // Selection auto-scroll depends on libghostty observing the pointer leave
         // the viewport rather than a cached in-bounds hover point.
@@ -8211,6 +8464,8 @@ final class GhosttySurfaceScrollView: NSView {
     private let keyboardCopyModeBadgeIconView: NSImageView
     private let keyboardCopyModeBadgeLabel: NSTextField
     let linkHoverIndicatorView: TerminalLinkHoverIndicatorView
+    var nativeLinkHoverURL: String?
+    var resolvedPathHoverURL: String?
     private let imageTransferIndicatorContainerView: NSView
     private let imageTransferIndicatorView: NSVisualEffectView
     private let imageTransferIndicatorSpinner: NSProgressIndicator

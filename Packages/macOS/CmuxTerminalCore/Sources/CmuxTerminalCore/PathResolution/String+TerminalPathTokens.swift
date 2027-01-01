@@ -73,6 +73,27 @@ extension String {
         return lines
     }
 
+    /// Returns one entry per physical viewport row, anchored at the top.
+    ///
+    /// Ghostty's viewport text capture preserves leading empty rows but omits
+    /// empty rows after the last rendered line. Those omitted rows therefore
+    /// belong at the bottom of the returned array. Padding them at the top
+    /// shifts pointer hit testing toward the bottom of the terminal.
+    ///
+    /// - Parameter rows: The number of physical rows in the viewport.
+    /// - Returns: Exactly `rows` top-anchored entries when `rows` is positive.
+    public func physicalViewportLines(rows: Int) -> [String] {
+        guard rows > 0 else { return [] }
+
+        var lines = split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if lines.count > rows {
+            lines = Array(lines.prefix(rows))
+        } else if lines.count < rows {
+            lines.append(contentsOf: repeatElement("", count: rows - lines.count))
+        }
+        return lines
+    }
+
     /// The receiver with one layer of matching shell quotes removed, or `nil`
     /// when the receiver is not a fully quoted token.
     func unquotedShellToken() -> String? {
@@ -160,44 +181,67 @@ extension String {
     /// raw whitespace-delimited segment first, then the shell-escape-aware
     /// token.
     func pathTokenCandidates(containingColumn column: Int) -> [String] {
-        var candidates: [String] = []
-
-        func append(_ candidate: String?) {
-            guard let candidate else { return }
-            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, !candidates.contains(trimmed) else { return }
-            candidates.append(trimmed)
-        }
-
-        append(rawPathSegment(containingColumn: column))
-        append(shellEscapedToken(containingColumn: column))
-
-        return candidates
+        pathTokenFragments(containingColumn: column).map(\.text)
     }
 
-    private func rawPathSegment(containingColumn column: Int) -> String? {
-        let characters = Array(self)
-        guard !characters.isEmpty, column >= 0, column < characters.count else { return nil }
-        guard !characters.isHardPathDelimiter(at: column) else { return nil }
+    /// Candidate fragments that contain a clicked terminal column.
+    func pathTokenFragments(containingColumn column: Int) -> [TerminalPathFragment] {
+        var fragments: [TerminalPathFragment] = []
 
-        var start = column
-        while start > 0, !characters.isHardPathDelimiter(at: start - 1) {
-            start -= 1
+        func append(_ fragment: TerminalPathFragment?) {
+            guard let fragment, !fragments.contains(fragment) else { return }
+            fragments.append(fragment)
         }
 
-        var end = column
-        while (end + 1) < characters.count, !characters.isHardPathDelimiter(at: end + 1) {
-            end += 1
-        }
-
-        let candidate = String(characters[start...end]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return candidate.isEmpty ? nil : candidate
+        append(rawPathFragments().first { $0.contains(column: column) })
+        append(shellEscapedTokenFragments().first { $0.contains(column: column) })
+        return fragments
     }
 
-    private func shellEscapedToken(containingColumn column: Int) -> String? {
-        let characters = Array(self)
-        guard !characters.isEmpty, column >= 0, column < characters.count else { return nil }
+    /// All token fragments that can participate in physical-row recovery.
+    ///
+    /// Shell tokens come first because TUI decorations such as `[file]` are
+    /// separated from the continued path by ordinary whitespace. Raw segments
+    /// remain as a fallback for terminal text that intentionally contains an
+    /// unescaped single space.
+    func hardWrappedPathFragments() -> [TerminalPathFragment] {
+        var fragments: [TerminalPathFragment] = []
+        for fragment in shellEscapedTokenFragments() + rawPathFragments()
+            where !fragments.contains(fragment) {
+            fragments.append(fragment)
+        }
+        return fragments
+    }
 
+    private func rawPathFragments() -> [TerminalPathFragment] {
+        let characters = Array(self)
+        guard !characters.isEmpty else { return [] }
+
+        var fragments: [TerminalPathFragment] = []
+        var index = 0
+        while index < characters.count {
+            while index < characters.count, characters.isHardPathDelimiter(at: index) {
+                index += 1
+            }
+            let start = index
+            while index < characters.count, !characters.isHardPathDelimiter(at: index) {
+                index += 1
+            }
+
+            guard start < index else { continue }
+            let text = String(characters[start..<index])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            fragments.append(TerminalPathFragment(text: text, columnRange: start..<index))
+        }
+        return fragments
+    }
+
+    private func shellEscapedTokenFragments() -> [TerminalPathFragment] {
+        let characters = Array(self)
+        guard !characters.isEmpty else { return [] }
+
+        var fragments: [TerminalPathFragment] = []
         var index = 0
         while index < characters.count {
             while index < characters.count, characters[index].isWhitespace {
@@ -227,12 +271,17 @@ extension String {
                 break
             }
 
-            if start < index, column >= start, column < index {
-                return String(characters[start..<index])
+            if start < index {
+                fragments.append(
+                    TerminalPathFragment(
+                        text: String(characters[start..<index]),
+                        columnRange: start..<index
+                    )
+                )
             }
         }
 
-        return nil
+        return fragments
     }
 }
 

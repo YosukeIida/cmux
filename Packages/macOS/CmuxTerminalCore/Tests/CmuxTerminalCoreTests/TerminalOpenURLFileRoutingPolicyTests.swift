@@ -54,4 +54,23 @@ import CmuxTerminalCore
             ) == false
         )
     }
+
+    @Test(
+        "Scheme-less local path intent is distinguished from web hosts",
+        arguments: [
+            ("research/docs/notes/report.md", true),
+            ("./research/docs/notes/report.md", true),
+            ("../research/docs/notes/report.md", true),
+            ("~/research/docs/notes/report.md", true),
+            ("/Users/dev/research/docs/notes/report.md", true),
+            ("example.com/docs/report.md", false),
+            ("localhost/docs/report.md", false),
+            ("127.0.0.1/docs/report.md", false),
+            ("https://example.com/docs/report.md", false),
+            ("report.md", false),
+        ]
+    )
+    func localPathIntent(rawValue: String, expected: Bool) {
+        #expect(policy.isLikelyLocalPathReference(rawValue) == expected)
+    }
 }

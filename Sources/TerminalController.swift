@@ -5207,26 +5207,36 @@ class TerminalController {
 
     func readTerminalTextRawSnapshot(
         terminalPanel: TerminalPanel,
-        includeScrollback: Bool
+        includeScrollback: Bool,
+        unwrap: Bool = true
     ) -> TerminalTextRawSnapshot? {
         guard terminalPanel.surface.surface != nil else { return nil }
         if includeScrollback {
             return TerminalTextRawSnapshot(
                 viewport: nil,
-                screen: readTerminalSelectionText(terminalPanel: terminalPanel, pointTag: GHOSTTY_POINT_SCREEN),
-                history: readTerminalSelectionText(terminalPanel: terminalPanel, pointTag: GHOSTTY_POINT_SURFACE),
-                active: readTerminalSelectionText(terminalPanel: terminalPanel, pointTag: GHOSTTY_POINT_ACTIVE)
+                screen: readTerminalSelectionText(terminalPanel: terminalPanel, pointTag: GHOSTTY_POINT_SCREEN, unwrap: unwrap),
+                history: readTerminalSelectionText(terminalPanel: terminalPanel, pointTag: GHOSTTY_POINT_SURFACE, unwrap: unwrap),
+                active: readTerminalSelectionText(terminalPanel: terminalPanel, pointTag: GHOSTTY_POINT_ACTIVE, unwrap: unwrap)
             )
         }
         return TerminalTextRawSnapshot(
-            viewport: readTerminalSelectionText(terminalPanel: terminalPanel, pointTag: GHOSTTY_POINT_VIEWPORT),
+            viewport: readTerminalSelectionText(terminalPanel: terminalPanel, pointTag: GHOSTTY_POINT_VIEWPORT, unwrap: unwrap),
             screen: nil,
             history: nil,
             active: nil
         )
     }
 
-    private func readTerminalSelectionText(terminalPanel: TerminalPanel, pointTag: ghostty_point_tag_e) -> String? {
+    /// `unwrap` mirrors the Ghostty core option of the same name: when true
+    /// (default), soft-wrapped rows are joined into one logical line. When
+    /// false, every physical screen row keeps its own newline, which callers
+    /// need when mapping a screen row/column (e.g. a mouse click) back to an
+    /// offset in the returned text — see `ghostty_surface_read_text_no_unwrap`.
+    private func readTerminalSelectionText(
+        terminalPanel: TerminalPanel,
+        pointTag: ghostty_point_tag_e,
+        unwrap: Bool = true
+    ) -> String? {
         guard let surface = terminalPanel.surface.surface else { return nil }
         let topLeft = ghostty_point_s(
             tag: pointTag,
@@ -5247,7 +5257,10 @@ class TerminalController {
         )
 
         var text = ghostty_text_s()
-        guard ghostty_surface_read_text(surface, selection, &text) else {
+        let readSucceeded = unwrap
+            ? ghostty_surface_read_text(surface, selection, &text)
+            : ghostty_surface_read_text_no_unwrap(surface, selection, &text)
+        guard readSucceeded else {
             return nil
         }
         defer {
@@ -5261,13 +5274,14 @@ class TerminalController {
         return String(decoding: rawData, as: UTF8.self)
     }
 
-    private func readTerminalTextBase64(terminalPanel: TerminalPanel, includeScrollback: Bool = false, lineLimit: Int? = nil) -> String {
+    private func readTerminalTextBase64(terminalPanel: TerminalPanel, includeScrollback: Bool = false, lineLimit: Int? = nil, unwrap: Bool = true) -> String {
         guard terminalPanel.surface.liveSurfaceForGhosttyAccess(reason: "readTerminalTextBase64") != nil else {
             return "ERROR: Terminal surface not found"
         }
         guard let snapshot = readTerminalTextRawSnapshot(
             terminalPanel: terminalPanel,
-            includeScrollback: includeScrollback
+            includeScrollback: includeScrollback,
+            unwrap: unwrap
         ) else {
             return "ERROR: Terminal surface not found"
         }
@@ -5577,12 +5591,14 @@ class TerminalController {
     private func readPlainTerminalTextForSnapshot(
         terminalPanel: TerminalPanel,
         includeScrollback: Bool = false,
-        lineLimit: Int? = nil
+        lineLimit: Int? = nil,
+        unwrap: Bool = true
     ) -> String? {
         let response = readTerminalTextBase64(
             terminalPanel: terminalPanel,
             includeScrollback: includeScrollback,
-            lineLimit: lineLimit
+            lineLimit: lineLimit,
+            unwrap: unwrap
         )
         guard response.hasPrefix("OK ") else { return nil }
         let base64 = String(response.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5596,11 +5612,17 @@ class TerminalController {
         return decoded
     }
 
+    /// `unwrap: false` is only honored on the plain (non-VT-export) path,
+    /// which is the only path callers requesting it use in practice: it
+    /// exists for terminal row/column-based lookups (Cmd-click path/link
+    /// resolution), which always read the live viewport with
+    /// `includeScrollback: false` and so never hit the VT-export branch.
     func readTerminalTextForSnapshot(
         terminalPanel: TerminalPanel,
         includeScrollback: Bool = false,
         lineLimit: Int? = nil,
-        allowVTExport: Bool = true
+        allowVTExport: Bool = true,
+        unwrap: Bool = true
     ) -> String? {
         if includeScrollback,
            allowVTExport,
@@ -5614,7 +5636,8 @@ class TerminalController {
         return readPlainTerminalTextForSnapshot(
             terminalPanel: terminalPanel,
             includeScrollback: includeScrollback,
-            lineLimit: lineLimit
+            lineLimit: lineLimit,
+            unwrap: unwrap
         )
     }
 

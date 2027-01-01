@@ -33,6 +33,7 @@ struct TerminalLinkOpenCoordinator {
         let trimmed = request.rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let container = containerResolver(request.sourceWorkspaceId, request.sourcePanelId)
         var normalizedOpenURLString = request.rawValue
+        var resolvedExistingLocalPath = false
 
         let canResolveLocalFilePath: Bool
         if let sourcePanelId = request.sourcePanelId, let container {
@@ -40,12 +41,16 @@ struct TerminalLinkOpenCoordinator {
         } else {
             canResolveLocalFilePath = false
         }
+        let fileRoutingPolicy = TerminalOpenURLFileRoutingPolicy()
+        let hasLocalPathIntent = canResolveLocalFilePath &&
+            fileRoutingPolicy.isLikelyLocalPathReference(trimmed)
         if !trimmed.isEmpty,
            canResolveLocalFilePath,
            let resolvedPath = TerminalPathResolver().resolveOpenURLFilePath(
                trimmed,
                cwd: resolvedWorkingDirectory(request: request, container: container)
            ) {
+            resolvedExistingLocalPath = true
             let fileURL = URL(fileURLWithPath: resolvedPath)
             if CommandClickFileOpenRouter.shouldRouteInCmux(
                 path: resolvedPath,
@@ -62,6 +67,16 @@ struct TerminalLinkOpenCoordinator {
             normalizedOpenURLString = resolvedPath
         }
 
+        // Ghostty sends configured path-regex matches through the same callback
+        // as URLs. A stale relative path must therefore be consumed here; if we
+        // return false or continue into bare-host routing, `research/docs/...`
+        // becomes `https://research` (and returning false lets Ghostty repeat
+        // the same mistake through its system fallback opener).
+        if hasLocalPathIntent, !resolvedExistingLocalPath {
+            log("link.openURL unresolvedLocalPath consumed raw=\(trimmed)")
+            return true
+        }
+
         guard let target = resolveTerminalOpenURLTarget(normalizedOpenURLString) else {
             log("link.openURL resolve failed")
             return false
@@ -76,7 +91,7 @@ struct TerminalLinkOpenCoordinator {
         }
         #endif
 
-        if TerminalOpenURLFileRoutingPolicy().shouldAttemptCmuxFileRouting(
+        if fileRoutingPolicy.shouldAttemptCmuxFileRouting(
             rawOpenURLValue: trimmed,
             target: target
         ), CommandClickFileOpenRouter.shouldRouteInCmux(

@@ -53,6 +53,40 @@ struct TerminalLinkOpenCoordinatorTests {
         #expect(externallyOpened == [url])
     }
 
+    @Test("Missing relative file path is consumed instead of becoming a web URL")
+    @MainActor
+    func missingRelativeFilePathDoesNotOpenBrowser() throws {
+        let defaults = makeDefaults()
+        let workspace = Workspace()
+        defer { workspace.teardownAllPanels() }
+        let sourcePanelId = try #require(workspace.focusedPanelId)
+        var externallyOpened: [URL] = []
+        let coordinator = TerminalLinkOpenCoordinator(
+            defaults: defaults,
+            containerResolver: { _, panelId in
+                panelId == sourcePanelId ? workspace : nil
+            },
+            externalOpen: { openedURL in
+                externallyOpened.append(openedURL)
+                return true
+            },
+            deferOperation: { operation in operation() }
+        )
+
+        let handled = coordinator.open(
+            TerminalLinkOpenRequest(
+                rawValue: "research/docs/notes/renamed-report.md",
+                sourceWorkspaceId: workspace.id,
+                sourcePanelId: sourcePanelId,
+                workingDirectory: FileManager.default.temporaryDirectory.path
+            )
+        )
+
+        #expect(handled)
+        #expect(externallyOpened.isEmpty)
+        #expect(!workspace.panels.values.contains { $0 is BrowserPanel })
+    }
+
     @Test("Dock terminal links split once, then reuse the right browser pane")
     @MainActor
     func dockEmbeddedLinksReuseThenSplit() throws {

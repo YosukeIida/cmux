@@ -12,6 +12,25 @@ When we change the fork, update this document and the parent submodule SHA.
 
 ## Current fork changes
 
+### Physical-row text reads for terminal path hit testing
+
+- Files:
+  - `include/ghostty.h`
+  - `src/Surface.zig`
+  - `src/apprt/embedded.zig`
+  - `src/terminal/Screen.zig`
+- Summary:
+  - Adds `ghostty_surface_read_text_no_unwrap`, an embedded API that keeps
+    one newline per physical terminal row instead of joining soft-wrapped rows.
+  - Preserves the historical unwrapped behavior for clipboard and existing
+    `ghostty_surface_read_text` callers.
+  - Lets cmux map an AppKit click cell to the corresponding captured row before
+    recovering paths split by terminal soft wraps or TUI-authored hard wraps.
+  - Covers both formatter modes with a focused soft-wrap selection test.
+  - Conflict note: future text-read API changes must keep the default clipboard
+    behavior unwrapped while retaining an explicit physical-row read for
+    coordinate-based hit testing.
+
 The submodule pinned by this branch is `36a46414a`, the fork-main merge of
 https://github.com/manaflow-ai/ghostty/pull/172. It combines the hidden-renderer
 reclamation and retry-deadline line through `4d6f0014f` with the resolved
@@ -1552,6 +1571,12 @@ These files change frequently upstream; be careful when rebasing the fork:
   - The `macos-background-from-layer` check sits next to the glass-style check in `updateFrame`.
     If upstream refactors the bg_color uniform update or the glass conditional, re-check that both
     paths still zero out `bg_color[3]` correctly.
+  - cmux can supply exact viewport ranges for a host-resolved path through
+    `ghostty_surface_set_external_link_hover`. Those cells replace the native partial regex hover
+    in the standard renderer; do not change this to additive highlighting, or wrapped paths will
+    regain duplicate underlines. The host override deliberately does not loosen Ghostty's generic
+    hard-wrap matcher because cmux uses working-directory and filesystem checks to disambiguate
+    arbitrary TUI-authored mid-token wraps.
 
 - `src/Surface.zig`, `src/apprt/embedded.zig`, `macos/Sources/Ghostty/Surface View/SurfaceView.swift`
   - The initial `focused` plumbing has to stay aligned across the C config, embedded runtime surface,

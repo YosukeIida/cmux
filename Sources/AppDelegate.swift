@@ -2425,16 +2425,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             let bounds = terminalPanel.hostedView.bounds
             guard bounds.width > 0, bounds.height > 0 else { return nil }
 
-            let size = ghostty_surface_size(surface)
-            let rows = max(Int(size.rows), 1)
-            let cols = max(Int(size.columns), 1)
-            let debugCellSize = terminalPanel.hostedView.debugCellSize
-            let cellWidth = debugCellSize.width > 0 ? debugCellSize.width : CGFloat(size.cell_width_px)
-            let cellHeight = debugCellSize.height > 0 ? debugCellSize.height : CGFloat(size.cell_height_px)
-            guard cellWidth > 0, cellHeight > 0 else { return nil }
-
-            let xInset = max(0, (bounds.width - (CGFloat(cols) * cellWidth)) / 2)
-            let yInset = max(0, (bounds.height - (CGFloat(rows) * cellHeight)) / 2)
+            var nativeGrid = ghostty_surface_grid_metrics_s()
+            guard ghostty_surface_grid_metrics(surface, &nativeGrid),
+                  nativeGrid.cell_width.isFinite,
+                  nativeGrid.cell_width > 0,
+                  nativeGrid.cell_height.isFinite,
+                  nativeGrid.cell_height > 0,
+                  nativeGrid.padding_left.isFinite,
+                  nativeGrid.padding_top.isFinite else {
+                return nil
+            }
+            let rows = max(Int(nativeGrid.rows), 1)
+            let cols = max(Int(nativeGrid.columns), 1)
+            let cellWidth = CGFloat(nativeGrid.cell_width)
+            let cellHeight = CGFloat(nativeGrid.cell_height)
+            let xInset = max(0, CGFloat(nativeGrid.padding_left))
+            let yInset = max(0, CGFloat(nativeGrid.padding_top))
             let pointClampX: (CGFloat) -> CGFloat = { x in
                 min(bounds.width - 4, max(4, x))
             }
