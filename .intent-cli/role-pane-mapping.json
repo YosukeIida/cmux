@@ -1,0 +1,37 @@
+{
+  "teams": {
+    "cmux-dev": {
+      "roles": {
+        "design": {
+          "resident": "herdr",
+          "workspace_id": "w1D",
+          "pane_id": "w1D:p1",
+          "cwd": "/Users/yosuke/.intent-teams/cmux/host",
+          "kind": "claude"
+        },
+        "orchestrator": {
+          "resident": "herdr",
+          "workspace_id": "w1D",
+          "pane_id": "w1D:p2",
+          "cwd": "/Users/yosuke/.intent-teams/cmux/host",
+          "kind": "claude"
+        },
+        "implementation": {
+          "resident": "herdr",
+          "workspace_id": "w1D",
+          "pane_id": "w1D:p3",
+          "cwd": "/Users/yosuke/.intent-teams/cmux/impl",
+          "kind": "claude"
+        },
+        "review": {
+          "resident": "herdr",
+          "workspace_id": "w1D",
+          "pane_id": "w1D:p4",
+          "cwd": "/Users/yosuke/.intent-teams/cmux/host",
+          "kind": "codex"
+        }
+      },
+      "workspace_id": "w1D"
+    }
+  }
+}
